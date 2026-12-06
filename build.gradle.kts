@@ -9,7 +9,7 @@ plugins {
 }
 
 group = "io.github.tricatch"
-version = "0.3.1"
+version = "0.4.0"
 
 application {
     mainClass.set("tricatch.oe.proxy.standalone.OeProxyMain")
