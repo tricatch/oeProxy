@@ -18,6 +18,7 @@ import tricatch.oe.proxy.spi.DefaultRouteResolver;
 import tricatch.oe.proxy.spi.ErrorPageRenderer;
 import tricatch.oe.proxy.spi.IdentifierCodec;
 import tricatch.oe.proxy.spi.PlainIdentifierCodec;
+import tricatch.oe.proxy.rewrite.RewriteRules;
 import tricatch.oe.proxy.spi.VirtualHostsLoader;
 import tricatch.oe.proxy.util.SocketUtils;
 import tricatch.oe.proxy.exception.NotReadyCaException;
@@ -185,6 +186,38 @@ public class ReverseProxyServer {
      */
     public static void setDefaultRouteResolver(DefaultRouteResolver resolver) {
         defaultRouteResolver = resolver;
+    }
+
+    // Changes made to relayed requests and responses (see RewriteRules). NONE (the default) relays
+    // everything as it is. One set for every owner: a server shared by several owners should not
+    // set any, since a rule would apply to all of them.
+    private static volatile RewriteRules rewriteRules = RewriteRules.NONE;
+    // Whether a rule's body.file may be read. Off by default: whoever writes the rules would
+    // otherwise read any file this process can.
+    private static volatile boolean rewriteFileAccess = false;
+
+    public static RewriteRules getRewriteRules() {
+        return rewriteRules;
+    }
+
+    /**
+     * Puts rewrite rules in force for the next request of every connection; null removes them.
+     * See {@link RewriteRules} for the syntax.
+     */
+    public static void setRewriteRules(RewriteRules rules) {
+        rewriteRules = rules == null ? RewriteRules.NONE : rules;
+    }
+
+    public static boolean isRewriteFileAccess() {
+        return rewriteFileAccess;
+    }
+
+    /**
+     * Lets a rule's {@code body.file} be read (off by default). Turn it on only where the rules'
+     * author may read the files of this process anyway, e.g. a desktop app's own user.
+     */
+    public static void setRewriteFileAccess(boolean enabled) {
+        rewriteFileAccess = enabled;
     }
 
     /**

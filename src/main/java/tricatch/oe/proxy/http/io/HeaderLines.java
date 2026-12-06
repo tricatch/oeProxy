@@ -121,7 +121,7 @@ public class HeaderLines extends ArrayList<ByteBuffer> {
 
     /**
      * Remove every header line matching this name (case-insensitive). Used to apply
-     * per-location "remove header" rules before forwarding a request/response.
+     * a rewrite rule's "--Name" before forwarding a request/response.
      * @param headerName header name, without the trailing colon
      */
     public void removeHeadersNamed(String headerName) {
@@ -136,11 +136,10 @@ public class HeaderLines extends ArrayList<ByteBuffer> {
 
     /**
      * Set a header line built from a "Name: Value" string, replacing any existing header
-     * with the same name. Used to apply per-location "add header" rules before forwarding.
-     * A CR or LF anywhere in headerLine is rejected outright rather than forwarded — this
-     * string comes from admin-editable vhost config (attacker-controllable: any authenticated
-     * user's own vhost), and writeHeaders() would otherwise serialize an embedded CRLF as real
-     * extra header lines on the wire, letting one configured header inject others.
+     * with the same name. Used to apply a rewrite rule's "Name: value" before forwarding.
+     * A CR or LF anywhere in headerLine is rejected outright rather than forwarded — the
+     * rules are user-written configuration, and writeHeaders() would otherwise serialize an
+     * embedded CRLF as real extra header lines on the wire, letting one header inject others.
      * @param headerLine full header line, e.g. "X-Custom-Header: value"
      */
     public void setHeaderLine(String headerLine) {

@@ -1,0 +1,772 @@
+package tricatch.oe.proxy.pass;
+
+import org.junit.jupiter.api.AfterAll;
+import org.junit.jupiter.api.AfterEach;
+import org.junit.jupiter.api.BeforeAll;
+import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.io.TempDir;
+import tricatch.oe.proxy.ReverseProxyServer;
+import tricatch.oe.proxy.event.HttpEvent;
+import tricatch.oe.proxy.event.HttpEventConsumer;
+import tricatch.oe.proxy.event.HttpEventManager;
+import tricatch.oe.proxy.event.HttpEventType;
+import tricatch.oe.proxy.rewrite.RewriteRules;
+
+import java.io.OutputStream;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.util.List;
+import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.concurrent.atomic.AtomicReference;
+
+import static org.assertj.core.api.Assertions.assertThat;
+import static tricatch.oe.proxy.pass.RelayFixture.*;
+
+// Rewrite rules applied to real exchanges through the TLS listener.
+class RewriteRelayTest {
+
+    private static final String HOST = "rewrite.test";
+
+    @TempDir
+    static Path dir;
+    private static RelayFixture proxy;
+
+    @BeforeAll
+    static void start() throws Exception {
+        proxy = new RelayFixture(dir, 30_000);
+    }
+
+    @AfterAll
+    static void stop() throws Exception {
+        proxy.close();
+    }
+
+    @AfterEach
+    void reset() {
+        ReverseProxyServer.setRewriteRules(null);
+        ReverseProxyServer.setRewriteFileAccess(false);
+    }
+
+    private static void routeAll(int port) throws Exception {
+        route("""
+                virtual:
+                  - domain: %s
+                    location:
+                      - host: http://127.0.0.1:%d
+                        path: [ /** ]
+                """.formatted(HOST, port));
+    }
+
+    private static void rules(String yaml) {
+        ReverseProxyServer.setRewriteRules(RewriteRules.parse(yaml.replace("HOST", HOST)));
+    }
+
+    /** Answers each request with a chunked body naming the path, so a desynced connection shows. */
+    private static void chunked(OutputStream out, String body) throws Exception {
+        byte[] b = body.getBytes(StandardCharsets.UTF_8);
+        out.write(("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nContent-Encoding: identity\r\n\r\n"
+                + Integer.toHexString(b.length) + "\r\n").getBytes(StandardCharsets.ISO_8859_1));
+        out.write(b);
+        out.write("\r\n0\r\n\r\n".getBytes(StandardCharsets.ISO_8859_1));
+        out.flush();
+    }
+
+    @Test
+    void requestHeaders_areChangedBeforeTheyGoUpstream() throws Exception {
+        AtomicReference<String> seen = new AtomicReference<>();
+        routeAll(proxy.http((in, out, socket) -> {
+            for (String head; !(head = head(in)).isEmpty(); ) {
+                seen.set(head);
+                reply(out, "ok");
+            }
+        }));
+        rules("""
+                - match: { host: HOST, path: /api/** }
+                  request: { header: [ "X-Debug: on", "--Cookie" ] }
+                """);
+
+        try (Client client = proxy.client(HOST)) {
+            client.send("GET /api/a?x=1 HTTP/1.1\r\nHost: " + HOST + "\r\nCookie: s=1\r\n\r\n");
+            assertThat(client.read().body()).isEqualTo("ok");
+            assertThat(seen.get()).contains("X-Debug: on").doesNotContain("Cookie");
+
+            client.send("GET /web HTTP/1.1\r\nHost: " + HOST + "\r\nCookie: s=1\r\n\r\n");
+            assertThat(client.read().body()).isEqualTo("ok");
+            assertThat(seen.get()).contains("Cookie: s=1").doesNotContain("X-Debug");
+        }
+    }
+
+    @Test
+    void aReplacedBody_keepsTheKeepAliveConnectionInStep() throws Exception {
+        routeAll(proxy.http((in, out, socket) -> {
+            for (String head; !(head = head(in)).isEmpty(); ) {
+                chunked(out, "upstream " + head.substring(4, head.indexOf(' ', 4)));
+            }
+        }));
+        rules("""
+                - match: { host: HOST, path: /mock/** }
+                  response:
+                    status: 201
+                    header: [ "Content-Type: application/json", "X-Mocked: yes" ]
+                    body: { text: '{"mock":true}' }
+                """);
+
+        try (Client client = proxy.client(HOST)) {
+            for (int i = 1; i <= 3; i++) {
+                // Had an upstream chunked body been left unread, the next response would start in it.
+                Response mocked = client.get(HOST, "/mock/" + i);
+                assertThat(mocked.status()).isEqualTo("HTTP/1.1 201 Created");
+                assertThat(mocked.headers()).contains("X-Mocked: yes", "Content-Length: 13")
+                        .doesNotContain("Transfer-Encoding", "Content-Encoding");
+                assertThat(mocked.body()).isEqualTo("{\"mock\":true}");
+            }
+        }
+    }
+
+    @Test
+    void aReplacedBody_afterAnUnchangedChunkedOne() throws Exception {
+        routeAll(proxy.http((in, out, socket) -> {
+            for (String head; !(head = head(in)).isEmpty(); ) {
+                reply(out, "upstream");
+            }
+        }));
+        rules("""
+                - match: { host: HOST, path: /mock }
+                  response: { body: { text: replaced } }
+                """);
+
+        try (Client client = proxy.client(HOST)) {
+            assertThat(client.get(HOST, "/a").body()).isEqualTo("upstream");
+            assertThat(client.get(HOST, "/mock").body()).isEqualTo("replaced");
+            assertThat(client.get(HOST, "/b").body()).isEqualTo("upstream");
+            assertThat(client.get(HOST, "/mock").body()).isEqualTo("replaced");
+        }
+    }
+
+    @Test
+    void aBodyUntilClose_isReplaced_andTheConnectionEnds() throws Exception {
+        routeAll(proxy.http((in, out, socket) -> {
+            head(in);
+            out.write("HTTP/1.1 200 OK\r\nConnection: close\r\n\r\nuntil close".getBytes(StandardCharsets.ISO_8859_1));
+            out.flush();
+        }));
+        rules("""
+                - match: { host: HOST }
+                  response: { body: { text: short } }
+                """);
+
+        try (Client client = proxy.client(HOST)) {
+            Response r = client.get(HOST, "/");
+            assertThat(r.body()).isEqualTo("short");
+            assertThat(client.in.read()).isEqualTo(-1);
+        }
+    }
+
+    @Test
+    void aBodyFile_isReadOnlyWithFileAccess() throws Exception {
+        routeAll(proxy.http(always("upstream")));
+        Path file = dir.resolve("mock.json");
+        Files.writeString(file, "{\"from\":\"file\"}");
+        rules("""
+                - name: from file
+                  match: { host: HOST }
+                  response: { body: { file: '%s' } }
+                """.formatted(file.toAbsolutePath().toString().replace("\\", "/")));
+        List<HttpEvent> events = new CopyOnWriteArrayList<>();
+        HttpEventConsumer monitor = monitor(events);
+        HttpEventManager.getInstance().addEventConsumer(monitor);
+        try (Client client = proxy.client(HOST)) {
+            assertThat(client.get(HOST, "/").body()).as("file access is off by default").isEqualTo("upstream");
+            ReverseProxyServer.setRewriteFileAccess(true);
+            assertThat(client.get(HOST, "/").body()).isEqualTo("{\"from\":\"file\"}");
+            awaitCount(events, HttpEventType.RES_REWRITE, 2);
+        } finally {
+            HttpEventManager.getInstance().removeEventConsumer(monitor);
+        }
+        List<HttpEvent> rewrites = events.stream().filter(e -> e.getType() == HttpEventType.RES_REWRITE).toList();
+        assertThat(rewrites).extracting(HttpEvent::getNote).containsExactly(RewriteRules.N_FILE_ACCESS, null);
+        assertThat(rewrites).allSatisfy(e -> assertThat(e.getRules()).containsExactly("from file"));
+    }
+
+    @Test
+    void aStatusWithoutBody_dropsTheUpstreamBody_andOneWithABodyGetsAnEmptyOne() throws Exception {
+        routeAll(proxy.http((in, out, socket) -> {
+            for (String head; !(head = head(in)).isEmpty(); ) {
+                if (head.startsWith("GET /304")) {
+                    out.write("HTTP/1.1 304 Not Modified\r\nETag: x\r\n\r\n".getBytes(StandardCharsets.ISO_8859_1));
+                    out.flush();
+                } else {
+                    reply(out, "upstream");
+                }
+            }
+        }));
+        rules("""
+                - match: { host: HOST, path: /204 }
+                  response: { status: 204 }
+                - match: { host: HOST, path: /304 }
+                  response: { status: 200 }
+                """);
+
+        try (Client client = proxy.client(HOST)) {
+            Response none = client.get(HOST, "/204");
+            assertThat(none.status()).isEqualTo("HTTP/1.1 204 No Content");
+            assertThat(none.headers()).doesNotContain("Content-Length");
+            Response empty = client.get(HOST, "/304");
+            assertThat(empty.status()).isEqualTo("HTTP/1.1 200 OK");
+            assertThat(empty.headers()).contains("Content-Length: 0");
+            assertThat(client.get(HOST, "/after").body()).isEqualTo("upstream");
+        }
+    }
+
+    @Test
+    void aHeadRequest_getsTheHeadersButNoBody() throws Exception {
+        routeAll(proxy.http((in, out, socket) -> {
+            for (String head; !(head = head(in)).isEmpty(); ) {
+                out.write("HTTP/1.1 200 OK\r\nContent-Length: 8\r\n\r\n".getBytes(StandardCharsets.ISO_8859_1));
+                if (head.startsWith("GET")) out.write("upstream".getBytes(StandardCharsets.ISO_8859_1));
+                out.flush();
+            }
+        }));
+        rules("""
+                - match: { host: HOST }
+                  response: { header: [ "X-Seen: 1" ], body: { text: replaced } }
+                """);
+
+        try (Client client = proxy.client(HOST)) {
+            client.send("HEAD / HTTP/1.1\r\nHost: " + HOST + "\r\n\r\n");
+            String head = head(client.in);
+            assertThat(head).contains("X-Seen: 1", "Content-Length: 8");
+            assertThat(client.get(HOST, "/").body()).isEqualTo("replaced");
+        }
+    }
+
+    @Test
+    void theMonitorSeesTheOriginalAndTheRewrittenHeaders() throws Exception {
+        routeAll(proxy.http(always("upstream")));
+        rules("""
+                - name: tag
+                  match: { host: HOST }
+                  request: { header: [ "X-Req: 1" ] }
+                  response: { header: [ "X-Res: 1" ], body: { text: replaced } }
+                """);
+        List<HttpEvent> events = new CopyOnWriteArrayList<>();
+        HttpEventConsumer monitor = monitor(events);
+        HttpEventManager.getInstance().addEventConsumer(monitor);
+        try (Client client = proxy.client(HOST)) {
+            assertThat(client.get(HOST, "/").body()).isEqualTo("replaced");
+            awaitCount(events, HttpEventType.RES_BODY, 1);
+        } finally {
+            HttpEventManager.getInstance().removeEventConsumer(monitor);
+        }
+        HttpEvent reqHeader = first(events, HttpEventType.REQ_HEADER);
+        HttpEvent reqRewrite = first(events, HttpEventType.REQ_REWRITE);
+        HttpEvent resHeader = first(events, HttpEventType.RES_HEADER);
+        HttpEvent resRewrite = first(events, HttpEventType.RES_REWRITE);
+        assertThat(reqHeader.getHeaders().toString()).doesNotContain("X-Req");
+        assertThat(reqRewrite.getHeaders().toString()).contains("X-Req: 1");
+        assertThat(reqRewrite.getRules()).containsExactly("tag");
+        assertThat(resHeader.getHeaders().toString()).doesNotContain("X-Res");
+        assertThat(resRewrite.getHeaders().toString()).contains("X-Res: 1");
+        assertThat(new String(first(events, HttpEventType.RES_BODY).getBody(), StandardCharsets.UTF_8)).isEqualTo("replaced");
+        assertThat(events.stream().filter(e -> e.getType() == HttpEventType.RES_BODY)).hasSize(1);
+    }
+
+    @Test
+    void removingTheRules_appliesToTheNextRequest() throws Exception {
+        routeAll(proxy.http(always("upstream")));
+        rules("""
+                - match: { host: HOST }
+                  response: { body: { text: replaced } }
+                """);
+        try (Client client = proxy.client(HOST)) {
+            assertThat(client.get(HOST, "/").body()).isEqualTo("replaced");
+            ReverseProxyServer.setRewriteRules(null);
+            assertThat(client.get(HOST, "/").body()).isEqualTo("upstream");
+        }
+    }
+
+    private static byte[] gzip(String text) throws Exception {
+        java.io.ByteArrayOutputStream b = new java.io.ByteArrayOutputStream();
+        try (java.util.zip.GZIPOutputStream z = new java.util.zip.GZIPOutputStream(b)) {
+            z.write(text.getBytes(StandardCharsets.UTF_8));
+        }
+        return b.toByteArray();
+    }
+
+    @Test
+    void aGzipChunkedBody_isEdited_sentPlain_andTheConnectionStaysInStep() throws Exception {
+        List<String> seen = new CopyOnWriteArrayList<>();
+        routeAll(proxy.http((in, out, socket) -> {
+            for (String head; !(head = head(in)).isEmpty(); ) {
+                seen.add(head);
+                byte[] z = gzip("{\"admin\":false,\"id\":7}");
+                out.write(("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Encoding: gzip\r\n"
+                        + "Transfer-Encoding: chunked\r\n\r\n").getBytes(StandardCharsets.ISO_8859_1));
+                // Two chunks, so the framing really has to be undone.
+                int half = z.length / 2;
+                out.write((Integer.toHexString(half) + "\r\n").getBytes(StandardCharsets.ISO_8859_1));
+                out.write(z, 0, half);
+                out.write(("\r\n" + Integer.toHexString(z.length - half) + "\r\n").getBytes(StandardCharsets.ISO_8859_1));
+                out.write(z, half, z.length - half);
+                out.write("\r\n0\r\n\r\n".getBytes(StandardCharsets.ISO_8859_1));
+                out.flush();
+            }
+        }));
+        rules("""
+                - name: admin
+                  match: { host: HOST, path: /me }
+                  response:
+                    body:
+                      replace:
+                        - { find: '"admin":false', with: '"admin":true' }
+                        - { find: '"id":([0-9]+)', with: '"id":$1$1', regex: true }
+                """);
+        List<HttpEvent> events = new CopyOnWriteArrayList<>();
+        HttpEventConsumer monitor = monitor(events);
+        HttpEventManager.getInstance().addEventConsumer(monitor);
+        try (Client client = proxy.client(HOST)) {
+            for (int i = 0; i < 2; i++) {
+                client.send("GET /me HTTP/1.1\r\nHost: " + HOST + "\r\nAccept-Encoding: gzip, deflate, br, zstd\r\n\r\n");
+                Response r = client.read();
+                assertThat(r.body()).isEqualTo("{\"admin\":true,\"id\":77}");
+                assertThat(r.headers()).contains("Content-Length: 22").doesNotContain("Content-Encoding", "Transfer-Encoding");
+            }
+            awaitCount(events, HttpEventType.RES_BODY, 2);
+        } finally {
+            HttpEventManager.getInstance().removeEventConsumer(monitor);
+        }
+        assertThat(seen).allSatisfy(h -> assertThat(h).contains("Accept-Encoding: gzip, deflate\r\n"));
+        assertThat(new String(first(events, HttpEventType.RES_BODY).getBody(), StandardCharsets.UTF_8)).isEqualTo("{\"admin\":true,\"id\":77}");
+        assertThat(first(events, HttpEventType.RES_REWRITE).getNote()).isNull();
+    }
+
+    @Test
+    void aBodyThatCannotBeEdited_isSentAsReceived_withANote() throws Exception {
+        routeAll(proxy.http((in, out, socket) -> {
+            for (String head; !(head = head(in)).isEmpty(); ) {
+                if (head.startsWith("GET /br")) {
+                    reply(out, "Content-Encoding: br\r\n", "brotli?");
+                } else if (head.startsWith("GET /bin")) {
+                    byte[] bin = {(byte) 0xff, (byte) 0xfe, 'a', 0};
+                    out.write(("HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\n").getBytes(StandardCharsets.ISO_8859_1));
+                    out.write(bin);
+                    out.flush();
+                } else {
+                    reply(out, "Content-Type: text/plain; charset=ISO-8859-1\r\n", "");
+                    // (the latin-1 case is below: reply() writes UTF-8)
+                }
+            }
+        }));
+        rules("""
+                - name: r
+                  match: { host: HOST }
+                  response: { body: { replace: [ { find: a, with: b } ] } }
+                """);
+        List<HttpEvent> events = new CopyOnWriteArrayList<>();
+        HttpEventConsumer monitor = monitor(events);
+        HttpEventManager.getInstance().addEventConsumer(monitor);
+        try (Client client = proxy.client(HOST)) {
+            Response br = client.get(HOST, "/br");
+            assertThat(br.body()).isEqualTo("brotli?");
+            assertThat(br.headers()).contains("Content-Encoding: br");
+            client.send("GET /bin HTTP/1.1\r\nHost: " + HOST + "\r\n\r\n");
+            String head = head(client.in);
+            assertThat(head).contains("Content-Length: 4");
+            assertThat(client.in.readNBytes(4)).containsExactly((byte) 0xff, (byte) 0xfe, 'a', 0);
+            assertThat(client.get(HOST, "/after").status()).isEqualTo("HTTP/1.1 200 OK");
+            awaitCount(events, HttpEventType.RES_REWRITE, 3);
+        } finally {
+            HttpEventManager.getInstance().removeEventConsumer(monitor);
+        }
+        assertThat(events.stream().filter(e -> e.getType() == HttpEventType.RES_REWRITE).map(HttpEvent::getNote).toList())
+                .containsExactly(RewriteRules.N_BODY_ENCODING, RewriteRules.N_BODY_BINARY, null);
+    }
+
+    @Test
+    void theContentTypeCharset_isUsed() throws Exception {
+        routeAll(proxy.http((in, out, socket) -> {
+            for (String head; !(head = head(in)).isEmpty(); ) {
+                byte[] latin = "café".getBytes(StandardCharsets.ISO_8859_1);
+                out.write(("HTTP/1.1 200 OK\r\nContent-Type: text/plain; charset=ISO-8859-1\r\nContent-Length: "
+                        + latin.length + "\r\n\r\n").getBytes(StandardCharsets.ISO_8859_1));
+                out.write(latin);
+                out.flush();
+            }
+        }));
+        rules("""
+                - match: { host: HOST }
+                  response: { body: { replace: [ { find: "café", with: "thé" } ] } }
+                """);
+        try (Client client = proxy.client(HOST)) {
+            client.send("GET / HTTP/1.1\r\nHost: " + HOST + "\r\n\r\n");
+            String head = head(client.in);
+            assertThat(head).contains("Content-Length: 3");
+            assertThat(client.in.readNBytes(3)).containsExactly('t', 'h', (byte) 0xe9);
+        }
+    }
+
+    @Test
+    void aLargeChunkedBody_isRelayedAsReceived_pastTheLimit() throws Exception {
+        int size = (int) (RewriteRules.MAX_BODY + RewriteRules.MAX_BODY / 2);
+        routeAll(proxy.http((in, out, socket) -> {
+            for (String head; !(head = head(in)).isEmpty(); ) {
+                out.write("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n".getBytes(StandardCharsets.ISO_8859_1));
+                byte[] chunk = new byte[64 * 1024];
+                java.util.Arrays.fill(chunk, (byte) 'a');
+                for (int sent = 0; sent < size; sent += chunk.length) {
+                    out.write((Integer.toHexString(chunk.length) + "\r\n").getBytes(StandardCharsets.ISO_8859_1));
+                    out.write(chunk);
+                    out.write("\r\n".getBytes(StandardCharsets.ISO_8859_1));
+                }
+                out.write("0\r\n\r\n".getBytes(StandardCharsets.ISO_8859_1));
+                out.flush();
+            }
+        }));
+        rules("""
+                - match: { host: HOST }
+                  response: { header: [ "X-Seen: 1" ], body: { replace: [ { find: a, with: b } ] } }
+                """);
+        try (Client client = proxy.client(HOST)) {
+            for (int round = 0; round < 2; round++) {
+                client.send("GET / HTTP/1.1\r\nHost: " + HOST + "\r\n\r\n");
+                String head = head(client.in);
+                assertThat(head).contains("X-Seen: 1", "Transfer-Encoding: chunked");
+                long data = 0;
+                while (true) {
+                    String line = line(client.in);
+                    int n = Integer.parseInt(line, 16);
+                    if (n == 0) {
+                        assertThat(line(client.in)).isEmpty();
+                        break;
+                    }
+                    byte[] b = client.in.readNBytes(n);
+                    assertThat(b[0]).isEqualTo((byte) 'a');
+                    data += n;
+                    assertThat(line(client.in)).isEmpty();
+                }
+                assertThat(data).isGreaterThanOrEqualTo(size);
+            }
+        }
+    }
+
+    private static String line(java.io.InputStream in) throws java.io.IOException {
+        StringBuilder b = new StringBuilder();
+        for (int c; (c = in.read()) >= 0 && c != '\n'; ) if (c != '\r') b.append((char) c);
+        return b.toString();
+    }
+
+    @Test
+    void theRequestBody_isEdited_orReplaced_beforeItGoesUpstream() throws Exception {
+        List<String> bodies = new CopyOnWriteArrayList<>();
+        List<String> heads = new CopyOnWriteArrayList<>();
+        routeAll(proxy.http((in, out, socket) -> {
+            for (String head; !(head = head(in)).isEmpty(); ) {
+                heads.add(head);
+                bodies.add(new String(in.readNBytes(contentLength(head)), StandardCharsets.UTF_8));
+                reply(out, "ok");
+            }
+        }));
+        rules("""
+                - match: { host: HOST, path: /edit }
+                  request: { body: { replace: [ { find: '"role":"user"', with: '"role":"admin"' } ] } }
+                - match: { host: HOST, path: /whole }
+                  request: { header: [ "Content-Type: text/plain" ], body: { text: replaced } }
+                """);
+        try (Client client = proxy.client(HOST)) {
+            String json = "{\"role\":\"user\"}";
+            client.send("POST /edit HTTP/1.1\r\nHost: " + HOST + "\r\nExpect: 100-continue\r\nContent-Length: " + json.length() + "\r\n\r\n" + json);
+            assertThat(client.read().body()).isEqualTo("ok");
+            // A chunked request body is sent with a length.
+            client.send("POST /whole HTTP/1.1\r\nHost: " + HOST + "\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n0\r\n\r\n");
+            assertThat(client.read().body()).isEqualTo("ok");
+            client.send("POST /other HTTP/1.1\r\nHost: " + HOST + "\r\nContent-Length: 2\r\n\r\nhi");
+            assertThat(client.read().body()).isEqualTo("ok");
+        }
+        assertThat(bodies).containsExactly("{\"role\":\"admin\"}", "replaced", "hi");
+        assertThat(heads.get(0)).contains("Content-Length: 16").doesNotContain("Expect");
+        assertThat(heads.get(1)).contains("Content-Length: 8", "Content-Type: text/plain").doesNotContain("Transfer-Encoding");
+    }
+
+    @Test
+    void aMock_answersWithoutTheUpstream_andKeepsTheConnection() throws Exception {
+        List<String> seen = new CopyOnWriteArrayList<>();
+        routeAll(proxy.http((in, out, socket) -> {
+            for (String head; !(head = head(in)).isEmpty(); ) {
+                seen.add(head.substring(0, head.indexOf("\r\n")));
+                in.readNBytes(contentLength(head));
+                reply(out, "upstream");
+            }
+        }));
+        rules("""
+                - name: users mock
+                  match: { host: HOST, path: /api/users }
+                  response:
+                    mock: true
+                    status: 201
+                    header: [ "Content-Type: application/json; charset=utf-8" ]
+                    body:
+                      text: '{"users":["kim"]}'
+                      replace: [ { find: kim, with: lee } ]
+                - match: { host: HOST, path: /empty }
+                  response: { mock: yes }
+                """);
+        List<HttpEvent> events = new CopyOnWriteArrayList<>();
+        HttpEventConsumer monitor = monitor(events);
+        HttpEventManager.getInstance().addEventConsumer(monitor);
+        try (Client client = proxy.client(HOST)) {
+            // A request body is read and dropped, so the next request starts where it should.
+            client.send("POST /api/users HTTP/1.1\r\nHost: " + HOST + "\r\nContent-Length: 5\r\n\r\nhello");
+            Response mocked = client.read();
+            assertThat(mocked.status()).isEqualTo("HTTP/1.1 201 Created");
+            assertThat(mocked.headers()).contains("Content-Type: application/json; charset=utf-8", "Content-Length: 17");
+            assertThat(mocked.body()).isEqualTo("{\"users\":[\"lee\"]}");
+
+            Response empty = client.get(HOST, "/empty");
+            assertThat(empty.status()).isEqualTo("HTTP/1.1 200 OK");
+            assertThat(empty.headers()).contains("Content-Length: 0");
+
+            assertThat(client.get(HOST, "/other").body()).isEqualTo("upstream");
+
+            client.send("HEAD /api/users HTTP/1.1\r\nHost: " + HOST + "\r\n\r\n");
+            assertThat(head(client.in)).contains("Content-Length: 17");
+            assertThat(client.get(HOST, "/api/users").body()).isEqualTo("{\"users\":[\"lee\"]}");
+            awaitCount(events, HttpEventType.RES_REWRITE, 4);
+        } finally {
+            HttpEventManager.getInstance().removeEventConsumer(monitor);
+        }
+        assertThat(seen).containsExactly("GET /other HTTP/1.1");
+        HttpEvent rewrite = first(events, HttpEventType.RES_REWRITE);
+        assertThat(rewrite.isMocked()).isTrue();
+        assertThat(rewrite.getRules()).containsExactly("users mock");
+        assertThat(new String(first(events, HttpEventType.REQ_BODY).getBody(), StandardCharsets.UTF_8)).isEqualTo("hello");
+    }
+
+    @Test
+    void aMock_needsNoReachableUpstream_andHonoursConnectionClose() throws Exception {
+        route("""
+                virtual:
+                  - domain: %s
+                    location:
+                      - host: http://127.0.0.1:1
+                        path: [ /** ]
+                """.formatted(HOST));
+        rules("""
+                - match: { host: HOST }
+                  response: { mock: true, body: { text: offline } }
+                """);
+        try (Client client = proxy.client(HOST)) {
+            assertThat(client.get(HOST, "/a").body()).isEqualTo("offline");
+            client.send("GET /b HTTP/1.1\r\nHost: " + HOST + "\r\nConnection: close\r\n\r\n");
+            Response last = client.read();
+            assertThat(last.body()).isEqualTo("offline");
+            assertThat(last.headers()).contains("Connection: close");
+            assertThat(client.in.read()).isEqualTo(-1);
+        }
+    }
+
+    @Test
+    void aBodyAnnouncedLargerThanTheLimit_isNotRead_butRelayedAsIs() throws Exception {
+        int size = (int) RewriteRules.MAX_BODY + 10;
+        routeAll(proxy.http((in, out, socket) -> {
+            for (String head; !(head = head(in)).isEmpty(); ) {
+                out.write(("HTTP/1.1 200 OK\r\nContent-Length: " + size + "\r\n\r\n").getBytes(StandardCharsets.ISO_8859_1));
+                byte[] chunk = new byte[64 * 1024];
+                java.util.Arrays.fill(chunk, (byte) 'a');
+                for (int left = size; left > 0; left -= chunk.length) out.write(chunk, 0, Math.min(left, chunk.length));
+                out.flush();
+            }
+        }));
+        rules("""
+                - match: { host: HOST }
+                  response: { body: { replace: [ { find: a, with: b } ] } }
+                """);
+        List<HttpEvent> events = new CopyOnWriteArrayList<>();
+        HttpEventConsumer monitor = monitor(events);
+        HttpEventManager.getInstance().addEventConsumer(monitor);
+        try (Client client = proxy.client(HOST)) {
+            for (int round = 0; round < 2; round++) {
+                client.send("GET / HTTP/1.1\r\nHost: " + HOST + "\r\n\r\n");
+                assertThat(contentLength(head(client.in))).isEqualTo(size);
+                byte[] body = client.in.readNBytes(size);
+                assertThat(body[0]).isEqualTo((byte) 'a');
+                assertThat(body[size - 1]).isEqualTo((byte) 'a');
+            }
+            awaitCount(events, HttpEventType.RES_REWRITE, 2);
+        } finally {
+            HttpEventManager.getInstance().removeEventConsumer(monitor);
+        }
+        assertThat(first(events, HttpEventType.RES_REWRITE).getNote()).isEqualTo(RewriteRules.N_BODY_SIZE);
+    }
+
+    @Test
+    void aRulesOwnAcceptEncoding_andContentEncoding_win() throws Exception {
+        List<String> heads = new CopyOnWriteArrayList<>();
+        routeAll(proxy.http((in, out, socket) -> {
+            for (String head; !(head = head(in)).isEmpty(); ) {
+                heads.add(head);
+                reply(out, "hello world");
+            }
+        }));
+        rules("""
+                - match: { host: HOST, path: /edit }
+                  request: { header: [ "Accept-Encoding: identity" ] }
+                  response: { body: { replace: [ { find: world, with: there } ] } }
+                - match: { host: HOST, path: /whole }
+                  response:
+                    header: [ "Content-Encoding: identity" ]
+                    body: { text: "hi world", replace: [ { find: world, with: all } ] }
+                """);
+        try (Client client = proxy.client(HOST)) {
+            client.send("GET /edit HTTP/1.1\r\nHost: " + HOST + "\r\nAccept-Encoding: gzip, br\r\n\r\n");
+            assertThat(client.read().body()).isEqualTo("hello there");
+            Response whole = client.get(HOST, "/whole");
+            assertThat(whole.body()).isEqualTo("hi world");
+            assertThat(whole.headers()).contains("Content-Encoding: identity");
+        }
+        assertThat(heads.get(0)).contains("Accept-Encoding: identity\r\n").doesNotContain("gzip");
+    }
+
+    @Test
+    void aWholeBodyAndItsReplacements_combine() throws Exception {
+        routeAll(proxy.http(always("upstream")));
+        rules("""
+                - match: { host: HOST }
+                  response: { body: { text: "hello world" } }
+                - match: { host: HOST }
+                  response: { body: { replace: [ { find: world, with: there } ] } }
+                """);
+        try (Client client = proxy.client(HOST)) {
+            assertThat(client.get(HOST, "/").body()).isEqualTo("hello there");
+            assertThat(client.get(HOST, "/").body()).isEqualTo("hello there");
+        }
+    }
+
+    @Test
+    void aRequestWithoutBody_getsTheRulesBody_andTheMonitorSeesWhatWasSent() throws Exception {
+        List<String> bodies = new CopyOnWriteArrayList<>();
+        List<String> heads = new CopyOnWriteArrayList<>();
+        routeAll(proxy.http((in, out, socket) -> {
+            for (String head; !(head = head(in)).isEmpty(); ) {
+                heads.add(head);
+                bodies.add(new String(in.readNBytes(contentLength(head)), StandardCharsets.UTF_8));
+                reply(out, "ok");
+            }
+        }));
+        rules("""
+                - name: fill
+                  match: { host: HOST, path: /fill }
+                  request: { body: { text: "q=1" } }
+                - name: edit
+                  match: { host: HOST, path: /edit }
+                  request: { body: { replace: [ { find: user, with: admin } ] } }
+                - name: none
+                  match: { host: HOST, path: /none }
+                  request: { body: { replace: [ { find: user, with: admin } ] } }
+                """);
+        List<HttpEvent> events = new CopyOnWriteArrayList<>();
+        HttpEventConsumer monitor = monitor(events);
+        HttpEventManager.getInstance().addEventConsumer(monitor);
+        try (Client client = proxy.client(HOST)) {
+            assertThat(client.get(HOST, "/fill").body()).isEqualTo("ok");
+            client.send("POST /edit HTTP/1.1\r\nHost: " + HOST + "\r\nContent-Length: 6\r\n\r\nr=user");
+            assertThat(client.read().body()).isEqualTo("ok");
+            // Nothing to edit: the request goes as it came.
+            assertThat(client.get(HOST, "/none").body()).isEqualTo("ok");
+            awaitCount(events, HttpEventType.REQ_REWRITE, 3);
+            awaitCount(events, HttpEventType.REQ_BODY, 2);
+        } finally {
+            HttpEventManager.getInstance().removeEventConsumer(monitor);
+        }
+        assertThat(bodies).containsExactly("q=1", "r=admin", "");
+        assertThat(heads.get(0)).contains("Content-Length: 3");
+        assertThat(heads.get(2)).doesNotContain("Content-Length");
+        List<String> sent = events.stream().filter(e -> e.getType() == HttpEventType.REQ_BODY)
+                .map(e -> new String(e.getBody(), StandardCharsets.UTF_8)).toList();
+        assertThat(sent).containsExactly("q=1", "r=admin");
+        assertThat(events.stream().filter(e -> e.getType() == HttpEventType.REQ_REWRITE).map(e -> e.getRules().get(0)).toList())
+                .containsExactly("fill", "edit", "none");
+    }
+
+    @Test
+    void aMock_withoutBodyStatus_withAFile_andAChunkedRequestBody() throws Exception {
+        routeAll(proxy.http(always("upstream")));
+        Path file = dir.resolve("mock-users.json");
+        Files.writeString(file, "[\"from file\"]");
+        rules("""
+                - match: { host: HOST, path: /gone }
+                  response: { mock: true, status: 204, body: { text: ignored } }
+                - match: { host: HOST, path: /file }
+                  response: { mock: true, body: { file: '%s' } }
+                """.formatted(file.toAbsolutePath().toString().replace("\\", "/")));
+        ReverseProxyServer.setRewriteFileAccess(true);
+        try (Client client = proxy.client(HOST)) {
+            client.send("DELETE /gone HTTP/1.1\r\nHost: " + HOST + "\r\nTransfer-Encoding: chunked\r\n\r\n3\r\nabc\r\n0\r\n\r\n");
+            String head = head(client.in);
+            assertThat(head).startsWith("HTTP/1.1 204 No Content").doesNotContain("Content-Length");
+            assertThat(client.get(HOST, "/file").body()).isEqualTo("[\"from file\"]");
+            assertThat(client.get(HOST, "/after").body()).isEqualTo("upstream");
+        }
+    }
+
+    @Test
+    void aMock_forAnHttp10Request_closesTheConnection() throws Exception {
+        routeAll(proxy.http(always("upstream")));
+        rules("""
+                - match: { host: HOST }
+                  response: { mock: true, body: { text: old } }
+                """);
+        try (Client client = proxy.client(HOST)) {
+            client.send("GET / HTTP/1.0\r\nHost: " + HOST + "\r\n\r\n");
+            Response r = client.read();
+            assertThat(r.body()).isEqualTo("old");
+            assertThat(r.headers()).contains("Connection: close");
+            assertThat(client.in.read()).isEqualTo(-1);
+        }
+    }
+
+    @Test
+    void aMock_answersANameNoVhostHas() throws Exception {
+        routeAll(proxy.http(always("upstream")));
+        String other = "unrouted." + HOST;
+        ReverseProxyServer.setRewriteRules(RewriteRules.parse("""
+                - match: { host: '*.%s' }
+                  response: { mock: true, body: { text: mocked } }
+                """.formatted(HOST)));
+        try (Client client = proxy.client(other)) {
+            assertThat(client.get(other, "/").body()).isEqualTo("mocked");
+        }
+        // Without the rule the name is not served.
+        ReverseProxyServer.setRewriteRules(null);
+        try (Client client = proxy.client(other)) {
+            assertThat(client.get(other, "/").status()).doesNotContain(" 200 ");
+        }
+    }
+
+    private static HttpEventConsumer monitor(List<HttpEvent> events) {
+        return new HttpEventConsumer() {
+            @Override
+            public String getClientId() {
+                return ReverseProxyServer.getIdentifierCodec().encode(OWNER);
+            }
+
+            @Override
+            public String getChannelId() {
+                return "rewrite-relay-test";
+            }
+
+            @Override
+            public void process(HttpEvent event) {
+                events.add(event);
+            }
+        };
+    }
+
+    private static void awaitCount(List<HttpEvent> events, HttpEventType type, int count) throws InterruptedException {
+        for (int i = 0; i < 50 && events.stream().filter(e -> e.getType() == type).count() < count; i++) Thread.sleep(100);
+    }
+
+    private static HttpEvent first(List<HttpEvent> events, HttpEventType type) {
+        return events.stream().filter(e -> e.getType() == type).findFirst().orElseThrow();
+    }
+}

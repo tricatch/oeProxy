@@ -88,8 +88,6 @@ final class DefaultRouting {
         VirtualPath path = new VirtualPath();
         path.setPath("/**");
         path.setTarget(new URL("https", route.connectHost(), route.port(), ""));
-        path.setAddHeader(List.of());
-        path.setRemoveHeader(List.of());
         return path;
     }
 

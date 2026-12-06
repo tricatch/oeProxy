@@ -7,6 +7,7 @@ import tricatch.oe.proxy.exception.GatewayTimeoutException;
 import tricatch.oe.proxy.http.HTTP;
 import tricatch.oe.proxy.http.io.*;
 import tricatch.oe.proxy.event.HttpEvent;
+import tricatch.oe.proxy.rewrite.RewritePlan;
 import tricatch.oe.proxy.event.HttpEventManager;
 import tricatch.oe.proxy.event.HttpEventType;
 import tricatch.oe.proxy.server.VThreadExecutor;
@@ -157,18 +158,26 @@ public class PassResponseExecutor implements Stopable {
                     passRequestExecutor.restoreConfiguredSoTimeout();
                 }
 
-                clientOut.writeHeaders(responseHeaders);
-                responseHeaderSent = true;
+                // Rewrite rules for this request's response (never a WebSocket upgrade's 101).
+                RewritePlan rewritePlan = upgrade ? null : passRequestExecutor.getRewritePlan();
+                HttpStream.Connection connection;
+                if (rewritePlan != null && rewritePlan.changesResponse()) {
+                    responseHeaderSent = true;
+                    connection = Rewriting.respond(rewritePlan, responseHeaders, response, isHeadRequest, serverIn, clientOut, ownerIdentifier, rid, monitored);
+                } else {
+                    clientOut.writeHeaders(responseHeaders);
+                    responseHeaderSent = true;
 
-                if (upgrade) {
-                    passRequestExecutor.startWebSocket();
-                    RelayBody.relayResponseBody(ownerIdentifier, rid, HttpStream.Flow.RES, response, serverIn, clientOut, monitored);
-                    passRequestExecutor.endWebSocketFromUpstream();
-                    return;
+                    if (upgrade) {
+                        passRequestExecutor.startWebSocket();
+                        RelayBody.relayResponseBody(ownerIdentifier, rid, HttpStream.Flow.RES, response, serverIn, clientOut, monitored);
+                        passRequestExecutor.endWebSocketFromUpstream();
+                        return;
+                    }
+
+                    // Relay response body to client
+                    connection = RelayBody.relayResponseBody(ownerIdentifier, rid, HttpStream.Flow.RES, response, serverIn, clientOut, monitored);
                 }
-
-                // Relay response body to client
-                HttpStream.Connection connection = RelayBody.relayResponseBody(ownerIdentifier, rid, HttpStream.Flow.RES, response, serverIn, clientOut, monitored);
                 if (connection == HttpStream.Connection.CLOSE) {
                     passRequestExecutor.setStop(true);
                 }

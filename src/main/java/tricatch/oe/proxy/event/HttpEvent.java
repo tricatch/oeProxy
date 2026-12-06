@@ -18,6 +18,9 @@ public class HttpEvent {
     private HttpStream httpStream;         // Body stream type (CHUNKED, CONTENT_LENGTH, etc.)
     private Integer opcode;                 // WebSocket opcode (for WS_FRAME)
     private String wsDirection;            // WebSocket direction: "REQ" or "RES" (for WS_FRAME)
+    private java.util.List<String> rules;  // Labels of the rewrite rules applied (for REQ_REWRITE, RES_REWRITE)
+    private String note;                   // Why a rule's change was not made, or null (for REQ_REWRITE, RES_REWRITE)
+    private boolean mocked;                // RES_REWRITE: the rules answered, the request did not go upstream
 
     public HttpEvent(String clientId, String rid, HttpEventType type) {
         this.clientId = clientId;
@@ -96,5 +99,29 @@ public class HttpEvent {
 
     public void setWsDirection(String wsDirection) {
         this.wsDirection = wsDirection;
+    }
+
+    public java.util.List<String> getRules() {
+        return rules;
+    }
+
+    public void setRules(java.util.List<String> rules) {
+        this.rules = rules;
+    }
+
+    public String getNote() {
+        return note;
+    }
+
+    public void setNote(String note) {
+        this.note = note;
+    }
+
+    public boolean isMocked() {
+        return mocked;
+    }
+
+    public void setMocked(boolean mocked) {
+        this.mocked = mocked;
     }
 }

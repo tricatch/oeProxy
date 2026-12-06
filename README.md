@@ -128,6 +128,84 @@ vhost와 기본 경로에 공통으로 적용됩니다.
 | 읽기 타임아웃 | 응답 시작은 요청을 마지막으로 보낸 시점부터 셈. 연결이 유휴였던 시간과 업로드가 진행 중인 시간은 포함하지 않음 |
 | 유휴 연결 | 업스트림이 닫으면 클라이언트 연결도 응답 없이 닫음 |
 
+## 요청·응답 바꾸기 (`RewriteRules`, 0.4.0부터)
+
+중계하는 요청과 응답을 규칙대로 바꿉니다. vhost와 기본 경로(`DefaultRouteResolver`)로 가는 요청 모두에
+적용됩니다. 규칙 문법과 검사는 라이브러리가 가지고 있고, 애플리케이션은 YAML 텍스트를 넘기기만 합니다.
+
+```java
+List<RewriteProblem> problems = RewriteRules.problems(yaml); // 편집기용: 줄 번호(0부터)와 코드
+ReverseProxyServer.setRewriteRules(RewriteRules.parse(yaml)); // 문제가 있으면 IllegalArgumentException
+ReverseProxyServer.setRewriteFileAccess(true);                // body.file 허용 (기본 꺼짐)
+ReverseProxyServer.setRewriteRules(null);                     // 규칙 해제
+```
+
+```yaml
+- name: 사용자 API 목업             # 선택. 적용된 곳에 표시되는 이름 (없으면 #순번)
+  enabled: true                    # 선택. 기본 true
+  match:
+    host: api.example.com          # 필수. 이름, 또는 *.example.com (그 아래 모든 이름)
+    path: /v1/users/**             # 선택. 쿼리를 뺀 경로의 Ant 패턴(목록 가능). 기본 /**
+    method: [GET, POST]            # 선택. 기본은 모든 메서드
+  request:
+    header:
+      - "X-Debug: 1"               # 설정 (같은 이름의 줄을 모두 바꿈)
+      - "--Cookie"                 # 삭제
+    body:                          # 선택. response.body와 같은 형식
+      replace: [ { find: '"role":"user"', with: '"role":"admin"' } ]
+  response:
+    mock: true                     # 선택. 업스트림에 보내지 않고 프록시가 바로 응답
+    status: 200                    # 선택. 200~599
+    header:
+      - "--Content-Security-Policy"
+    body:                          # 선택
+      text: |                      # 본문 전체를 바꿈. text와 file은 함께 쓸 수 없음
+        {"users": []}
+      # file: /abs/path/users.json # 절대 경로. 응답마다 읽음, 16MB까지
+      replace:                     # 본문 글자 찾아 바꾸기. 차례로 적용
+        - { find: '"admin":false', with: '"admin":true' }
+        - { find: 'id=([0-9]+)', with: 'id=$1-test', regex: true }   # Java 정규식, $1은 그룹
+```
+
+- 켜진 규칙 중 요청에 맞는 것이 **모두** 문서 순서대로 적용됩니다. 헤더 변경과 `replace`는 차례로 쌓이고,
+  상태 코드와 본문 전체(`text`/`file`)는 마지막으로 정한 규칙이 이깁니다.
+- `replace`는 본문 전체를 정한 규칙이 있으면 그 본문에, 없으면 원래 본문에 적용됩니다. 원래 본문을 고칠
+  때는 본문을 끝까지(16MB까지, `MAX_BODY`) 모은 뒤 chunked 틀과 gzip·deflate 압축을 풀고,
+  `Content-Type`의 charset(없으면 UTF-8)으로 읽어 바꾼 다음, 압축 없이 `Content-Length`를 붙여 보냅니다.
+  응답 본문을 고치는 요청은 `Accept-Encoding`을 `gzip, deflate`로 바꿔 보냅니다(br·zstd는 풀 수 없음).
+- 고칠 수 없는 본문(16MB 초과, 다른 압축, 텍스트가 아님, 정규식 그룹 오류)은 받은 그대로 보내고 이유를
+  note로 남깁니다. 16MB를 넘는 chunked 본문은 모아 둔 부분부터 그대로 이어서 보냅니다.
+- 요청 본문을 바꿀 때는 본문을 먼저 받은 뒤 헤더를 보내므로 `Expect: 100-continue`를 지웁니다(curl은
+  1초 기다린 뒤 본문을 보냅니다).
+- `Content-Length`, `Transfer-Encoding`, `Connection`, `Upgrade`는 바꿀 수 없습니다(`PROTECTED_HEADERS`).
+  본문을 바꾸면 프록시가 `Content-Length`를 새로 붙이고, 규칙이 직접 정하지 않는 한 `Content-Encoding`을
+  지웁니다. 업스트림의 본문은 끝까지 읽어서 버리므로 keep-alive 연결은 그대로 이어집니다.
+- HEAD 요청과 204·304 응답에는 본문을 보내지 않습니다. 상태 코드를 204·304로 바꾸면 업스트림의 본문을
+  버리고, 204·304를 본문이 있는 상태로 바꾸면 `Content-Length: 0`을 붙입니다.
+- `mock: true`인 규칙이 하나라도 맞으면 요청을 업스트림에 보내지 않습니다. 라우팅보다 먼저 판단하므로
+  업스트림이 꺼져 있거나 없는 이름이어도 응답합니다. 요청 본문은 끝까지 읽어 버리고, 상태 코드(기본 200),
+  응답 헤더, 본문(`text`/`file`, 없으면 빈 본문, `replace` 적용)에 `Content-Length`를 붙여 보냅니다.
+  요청이 `Connection: close`이거나 HTTP/1.0이면 응답 후 연결을 닫습니다. WebSocket 업그레이드 요청에는
+  적용되지 않습니다. 모니터의 `RES_REWRITE`는 `isMocked()`가 true이고 `RES_HEADER`는 없습니다.
+- WebSocket의 101 응답은 바꾸지 않습니다(업그레이드 요청의 헤더는 바뀝니다).
+- `body.file`은 `setRewriteFileAccess(true)`일 때만 읽습니다. 규칙을 쓰는 사람이 이 프로세스의 파일을
+  어차피 읽을 수 있는 곳(데스크톱 앱 등)에서만 켜세요.
+- 규칙은 모든 오너에게 적용됩니다. 여러 오너가 함께 쓰는 서버에서는 설정하지 마세요.
+- 검사 결과(`RewriteProblem.code()`)는 `RewriteRules.P_*` 상수 중 하나입니다. 라이브러리는 UI 언어를
+  모르므로 애플리케이션이 코드를 자기 메시지로 바꿔 보여 줍니다.
+- 모니터 이벤트: 규칙이 무언가를 바꾸면 `REQ_REWRITE`(바뀐 요청 헤더)와 `RES_REWRITE`(바뀐 응답 헤더)가
+  더해집니다. `getRules()`는 적용된 규칙 이름, `RES_REWRITE`의 `getNote()`는 본문을 바꾸지 못한 이유
+  (`RewriteRules.N_*`) 또는 null입니다. 요청 본문에 대한 이유는 `REQ_REWRITE`의 `getNote()`에 있습니다.
+  `REQ_HEADER`/`RES_HEADER`는 계속 받은 그대로의 헤더이고, 본문을 바꾼 메시지의 `REQ_BODY`/`RES_BODY`는
+  보낸 본문(압축 없음)입니다.
+
+## 0.3.1에서 올릴 때
+
+- **vhost location의 `header:`(요청 헤더 추가·삭제)를 없앴습니다.** 같은 일은 Rewrite 규칙의
+  `request.header`로 합니다. `header:`가 남아 있는 vhost YAML은 오류 없이 읽히지만 그 줄은 무시됩니다.
+  `VirtualLocation.getHeader()`, `VirtualPath.getAddHeader()`/`getRemoveHeader()`가 없어졌습니다.
+- 이벤트 종류에 `REQ_REWRITE`, `RES_REWRITE`가 더해졌습니다. 규칙을 설정하지 않으면 만들어지지 않습니다.
+
 ## 0.3.0에서 올릴 때
 
 API는 추가만 있으며, 동작은 다음이 달라집니다.
@@ -212,7 +290,8 @@ HttpEventManager.getInstance().removeEventConsumer(consumer);
 - 워커 스레드(4~8개)는 첫 `addEventConsumer()` 호출 때 시작됩니다. 아무도 구독하지 않는
   프록시(독립 실행 기본값 포함)에서는 스레드가 전혀 만들어지지 않습니다.
 - `process()`가 예외를 던지면 그 채널만 구독이 해제되고, 같은 오너의 다른 채널은 영향받지 않습니다.
-- 이벤트 종류(`HttpEventType`): `REQ_HEADER`, `REQ_BODY`, `RES_HEADER`, `RES_BODY`, `WS_FRAME`.
+- 이벤트 종류(`HttpEventType`): `REQ_HEADER`, `REQ_BODY`, `RES_HEADER`, `RES_BODY`, `WS_FRAME`,
+  `REQ_REWRITE`, `RES_REWRITE`(Rewrite 규칙이 바꾼 경우만).
   `event.getRid()`가 같은 요청/응답 이벤트를 묶는 요청 id입니다.
   요청 하나에 `RES_HEADER`는 최종 응답(또는 WebSocket의 101) 한 번입니다. 100, 103 같은 중간 응답은
   이벤트가 없습니다.
@@ -220,8 +299,8 @@ HttpEventManager.getInstance().removeEventConsumer(consumer);
   (`NONE`, `CONTENT_LENGTH`, `CHUNKED`, `UNTIL_CLOSE`, `WEBSOCKET` 등)를 함께 전달합니다.
   `NONE`/`NULL`이면 이어지는 `REQ_BODY`/`RES_BODY` 이벤트가 오지 않으므로 기다릴 필요가 없습니다.
 - `event.getHeaders()`는 이벤트를 만드는 시점의 **스냅샷 복사본**(`HeaderLines.copy()`)입니다.
-  프록시가 이후 헤더를 고쳐 써도 영향받지 않습니다. `REQ_HEADER`는 요청 헤더 규칙
-  (add/remove header)이 적용되기 전, 클라이언트에게서 받은 그대로의 헤더입니다.
+  프록시가 이후 헤더를 고쳐 써도 영향받지 않습니다. `REQ_HEADER`는 Rewrite 규칙이 적용되기 전,
+  클라이언트에게서 받은 그대로의 헤더입니다.
   워커 스레드가 여러 개라 같은 `rid`의 이벤트가 순서대로 처리된다는 보장이 없습니다.
 - `HttpEventMonitorConsumer`는 이벤트를 SSE 형식으로 내보내는 기성 구현입니다.
 

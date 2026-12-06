@@ -15,6 +15,7 @@ import tricatch.oe.proxy.http.io.HttpStreamWriter;
 import tricatch.oe.proxy.event.HttpEvent;
 import tricatch.oe.proxy.event.HttpEventManager;
 import tricatch.oe.proxy.event.HttpEventType;
+import tricatch.oe.proxy.rewrite.RewritePlan;
 import tricatch.oe.proxy.server.VThreadExecutor;
 import tricatch.oe.proxy.server.VirtualHosts;
 import tricatch.oe.proxy.server.VirtualPath;
@@ -38,7 +39,6 @@ import java.net.SocketTimeoutException;
 import java.net.URL;
 import java.net.UnknownHostException;
 import java.util.List;
-import java.util.Locale;
 import java.util.Objects;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicLong;
@@ -137,6 +137,9 @@ public class PassRequestExecutor implements Stopable {
     private String selfLoopIdentifierHeader = null;
     private boolean selfLoopChecked = false;
     private volatile boolean webSocketRequest = false;
+    // What the rewrite rules change for the current request (null: nothing). Written by this
+    // thread before the request goes upstream, read by the response thread for its response.
+    private volatile RewritePlan rewritePlan = null;
 
     public PassRequestExecutor(Socket clientSocket, int connectTimeout, int readTimeout){
 
@@ -293,6 +296,10 @@ public class PassRequestExecutor implements Stopable {
         if (this.serverSocket != null) this.serverSocket.setSoTimeout(this.serverReadTimeout);
     }
 
+    public RewritePlan getRewritePlan(){
+        return this.rewritePlan;
+    }
+
     public VirtualPath getCurrentVirtualPath(){
         return this.preVirtualPath;
     }
@@ -387,7 +394,7 @@ public class PassRequestExecutor implements Stopable {
 
                 // Enqueue REQ header HttpEvent after parsing so it can carry the body stream type.
                 // It holds a snapshot copy of the headers as received, since the live object is
-                // rewritten by applyHeaderRules() below and shared with this proxy thread.
+                // changed by the rewrite rules below and shared with this proxy thread.
                 // Skipped entirely when no monitor tab is watching, same as the body relay classes.
                 if (this.monitored) {
                     HttpEvent reqHeaderEvent = new HttpEvent(this.ownerIdentifier, this.rid, HttpEventType.REQ_HEADER);
@@ -416,6 +423,15 @@ public class PassRequestExecutor implements Stopable {
                             , httpRequest.getConnection()
                             , httpRequest.getContentLength()
                     );
+                }
+
+                // Rewrite rules: the plan is decided once per request, here, before routing, so that
+                // a mock answers even a name with no upstream at all.
+                RewritePlan plan = Rewriting.plan(httpRequest);
+                if (plan != null && plan.mocks() && !this.webSocketRequest) {
+                    // No response is in flight: the previous one ended before this request was read.
+                    if (Rewriting.mock(plan, httpRequest, clientIn, clientOut, this.ownerIdentifier, rid, this.monitored)) break;
+                    continue;
                 }
 
                 String vhostKey = HostNames.vhostKey(this.virtualHosts, httpRequest.getHost());
@@ -491,11 +507,18 @@ public class PassRequestExecutor implements Stopable {
 
                 setAwaitingResponse(true);
 
-                // Apply configured per-location header add/remove rules before forwarding upstream.
-                applyHeaderRules(requestHeaders, virtualPath);
-
-                //write-req-header
-                serverOut.writeHeaders(requestHeaders);
+                // The response thread reads the plan for the response to this same request (set
+                // before the request goes upstream, so before any response to it can arrive).
+                this.rewritePlan = plan;
+                // A changed request writes its own headers and body; an upgrade's frames are relayed as they are.
+                HttpStream.Connection rewritten = null;
+                if (this.rewritePlan != null && this.rewritePlan.changesRequest() && !this.webSocketRequest) {
+                    rewritten = Rewriting.request(this.rewritePlan, requestHeaders, httpRequest, clientIn, serverOut, this.ownerIdentifier, rid, this.monitored);
+                } else {
+                    Rewriting.applyToRequest(this.rewritePlan, requestHeaders, this.ownerIdentifier, rid, this.monitored);
+                    //write-req-header
+                    serverOut.writeHeaders(requestHeaders);
+                }
 
                 if (this.webSocketRequest) {
                     while (this.awaitingResponse && !this.stop) {
@@ -509,7 +532,8 @@ public class PassRequestExecutor implements Stopable {
                 }
 
                 // Relay request body to server if exists (for an upgraded connection: its frames)
-                HttpStream.Connection connection = RelayBody.relayRequestBody(this.ownerIdentifier, rid, HttpStream.Flow.REQ, httpRequest, clientIn, serverOut, this.monitored);
+                HttpStream.Connection connection = rewritten != null ? rewritten
+                        : RelayBody.relayRequestBody(this.ownerIdentifier, rid, HttpStream.Flow.REQ, httpRequest, clientIn, serverOut, this.monitored);
                 if (connection == HttpStream.Connection.CLOSE) {
                     this.stop = true;
                 }
@@ -660,40 +684,6 @@ public class PassRequestExecutor implements Stopable {
             resource.close();
         } catch (Exception e) {
             logger.debug("Error closing {}: {}", label, e.getMessage());
-        }
-    }
-
-    // Header names applyHeaderRules() must never let a per-location add/remove rule touch.
-    // requestHeaders.parseHttpRequest() (called before applyHeaderRules(), see run()) already
-    // read Content-Length/Transfer-Encoding off the ORIGINAL headers to run validateFraming()
-    // and to decide httpRequest.getHttpStream() — the body-framing mode RelayBody.relayRequestBody()
-    // then relays by. A location rule that added/removed one of these after that point would
-    // desync what the rewritten headers *declare* to the backend from what body framing is
-    // *actually* relayed, silently reintroducing the exact CL/TE ambiguity validateFraming()
-    // exists to reject — this vhost config is attacker-controllable (any authenticated user's
-    // own vhost, see ReverseProxyServer's YAML-loading comment), so this isn't just a
-    // misconfiguration guard.
-    private static final java.util.Set<String> HEADER_RULES_PROTECTED_NAMES = java.util.Set.of(
-            "content-length", "transfer-encoding", "connection"
-    );
-
-    private void applyHeaderRules(HeaderLines requestHeaders, VirtualPath virtualPath) {
-        List<String> removeHeader = virtualPath.getRemoveHeader();
-        if (removeHeader != null) {
-            for (String name : removeHeader) {
-                if (name == null || HEADER_RULES_PROTECTED_NAMES.contains(name.trim().toLowerCase(Locale.ROOT))) continue;
-                requestHeaders.removeHeadersNamed(name);
-            }
-        }
-        List<String> addHeader = virtualPath.getAddHeader();
-        if (addHeader != null) {
-            for (String headerLine : addHeader) {
-                if (headerLine == null) continue;
-                int colon = headerLine.indexOf(':');
-                if (colon <= 0) continue;
-                if (HEADER_RULES_PROTECTED_NAMES.contains(headerLine.substring(0, colon).trim().toLowerCase(Locale.ROOT))) continue;
-                requestHeaders.setHeaderLine(headerLine);
-            }
         }
     }
 

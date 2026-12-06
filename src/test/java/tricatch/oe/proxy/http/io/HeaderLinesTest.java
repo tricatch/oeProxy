@@ -200,7 +200,7 @@ class HeaderLinesTest {
         assertThatIllegalArgumentException().isThrownBy(() -> lines.parseHttpResponse(false));
     }
 
-    // ── removeHeadersNamed / setHeaderLine (per-location header add/remove rules) ──────
+    // ── removeHeadersNamed / setHeaderLine (rewrite rules header changes) ──────
 
     @Test
     void removeHeadersNamed_removesAllMatchingLines_caseInsensitively() {
