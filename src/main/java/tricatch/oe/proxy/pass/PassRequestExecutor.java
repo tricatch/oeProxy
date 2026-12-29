@@ -126,6 +126,10 @@ public class PassRequestExecutor implements Stopable {
     // "not monitored", which would otherwise leave the frontend an orphaned RES_HEADER/body event
     // with no REQ_HEADER row to attach it to (see PassResponseExecutor.isMonitored()).
     private boolean monitored = false;
+    // The current request's headers as received, and whether a REQ_HEADER event told of it yet: one
+    // rejected before that is told of together with its error response (see answer()).
+    private HeaderLines requestHeaders = null;
+    private boolean requestReported = false;
 
     // Resolved at most once per accepted connection (not per request - a keep-alive connection
     // can carry many requests) from SelfLoopOwnerRegistry, for a ${PROXY_SVR}/loopback forward-proxy
@@ -343,6 +347,8 @@ public class PassRequestExecutor implements Stopable {
 
                 //read-req-header
                 HeaderLines requestHeaders = new HeaderLines(HTTP.INIT_HEADER_LINES);
+                this.requestHeaders = requestHeaders;
+                this.requestReported = false;
                 int bytesRead = clientIn.readHeaders(requestHeaders, HTTP.MAX_HEADER_LENGTH);
 
                 if (bytesRead == -1) {
@@ -379,12 +385,7 @@ public class PassRequestExecutor implements Stopable {
                 if ((this.identifierHeader == null || this.identifierHeader.isBlank()) && this.selfLoopIdentifierHeader != null) {
                     this.identifierHeader = this.selfLoopIdentifierHeader;
                 }
-                try {
-                    this.virtualHosts = ReverseProxyServer.getVirtualHosts(this.clientId, this.identifierHeader);
-                } catch (NotFoundProxyVirtualHostsException e) {
-                    if (!e.isNoneConfigured() || !DefaultRouting.isAvailable(this.clientSocket)) throw e;
-                    this.virtualHosts = new VirtualHosts();
-                }
+                // Before the routes are looked up, so that a request without any can be monitored too.
                 this.ownerIdentifier = ReverseProxyServer.resolveIdentifier(this.clientId, this.identifierHeader);
 
                 // Whether any monitor tab is watching this owner — events are tagged by resolved
@@ -393,6 +394,13 @@ public class PassRequestExecutor implements Stopable {
                 // ReverseProxyServer.resolveIdentifier()).
                 this.monitored = HttpEventManager.getInstance().hasSubscriber(this.ownerIdentifier);
 
+                try {
+                    this.virtualHosts = ReverseProxyServer.getVirtualHosts(this.clientId, this.identifierHeader);
+                } catch (NotFoundProxyVirtualHostsException e) {
+                    if (!e.isNoneConfigured() || !DefaultRouting.isAvailable(this.clientSocket)) throw e;
+                    this.virtualHosts = new VirtualHosts();
+                }
+
                 // Parse HTTP request
                 HttpRequest httpRequest = requestHeaders.parseHttpRequest();
 
@@ -400,12 +408,7 @@ public class PassRequestExecutor implements Stopable {
                 // It holds a snapshot copy of the headers as received, since the live object is
                 // changed by the rewrite rules below and shared with this proxy thread.
                 // Skipped entirely when no monitor tab is watching, same as the body relay classes.
-                if (this.monitored) {
-                    HttpEvent reqHeaderEvent = new HttpEvent(this.ownerIdentifier, this.rid, HttpEventType.REQ_HEADER);
-                    reqHeaderEvent.setHeaders(requestHeaders.copy());
-                    reqHeaderEvent.setHttpStream(httpRequest.getHttpStream());
-                    HttpEventManager.getInstance().enqueue(reqHeaderEvent);
-                }
+                reportRequest(httpRequest.getHttpStream());
                 this.currentHost = httpRequest.getHost();
                 this.currentMethod = httpRequest.getMethod();
                 this.webSocketRequest = HttpStream.WEBSOCKET == httpRequest.getHttpStream();
@@ -588,7 +591,7 @@ public class PassRequestExecutor implements Stopable {
             );
             try {
                 if (clientOut != null && claimErrorResponse()) {
-                    HtmlUtil.writeBadGatewayResponse(clientOut, e, this.clientHints);
+                    answer(HtmlUtil.badGateway(e, this.clientHints), clientOut, false);
                 }
             } catch (IOException io) {
                 logger.error("{}, Failed to write 502 response: {}", uid, io.getMessage(), io);
@@ -621,7 +624,7 @@ public class PassRequestExecutor implements Stopable {
             logger.warn("{}, {}", uid, e.getMessage());
             try {
                 if (clientOut != null && claimErrorResponse()) {
-                    HtmlUtil.writeNotFoundVhostResponse(clientOut, e.getRequestHost(), e.getRequestPath(), this.clientHints);
+                    answer(HtmlUtil.notFoundVhost(e.getRequestHost(), e.getRequestPath(), this.clientHints), clientOut, false);
                 }
             } catch (IOException io) {
                 logger.error("{}, Failed to write not-found-vhost response: {}", uid, io.getMessage(), io);
@@ -630,7 +633,7 @@ public class PassRequestExecutor implements Stopable {
             logger.warn("{}, {}", uid, e.getMessage());
             try {
                 if (clientOut != null && claimErrorResponse()) {
-                    HtmlUtil.writeMisdirectedRequestResponse(clientOut, e.getMessage());
+                    answer(HtmlUtil.misdirectedRequest(e.getMessage()), clientOut, false);
                 }
             } catch (IOException io) {
                 logger.error("{}, Failed to write 421 response: {}", uid, io.getMessage(), io);
@@ -646,7 +649,7 @@ public class PassRequestExecutor implements Stopable {
             logger.warn("{}, {}", uid, e.getMessage());
             try {
                 if (clientOut != null && claimErrorResponse()) {
-                    HtmlUtil.writeNoVhostsResponse(clientOut, this.clientId, this.identifierHeader, this.clientHints);
+                    answer(HtmlUtil.noVhosts(this.clientId, this.identifierHeader, this.clientHints), clientOut, false);
                 }
             } catch (IOException io) {
                 logger.error("{}, Failed to write no-vhosts response: {}", uid, io.getMessage(), io);
@@ -657,7 +660,7 @@ public class PassRequestExecutor implements Stopable {
             logger.warn("{}, Rejected malformed/ambiguous request: {}", uid, e.getMessage());
             try {
                 if (clientOut != null && claimErrorResponse()) {
-                    HtmlUtil.writeBadRequestResponse(clientOut, e.getMessage());
+                    answer(HtmlUtil.badRequest(e.getMessage()), clientOut, false);
                 }
             } catch (IOException io) {
                 logger.error("{}, Failed to write 400 response: {}", uid, io.getMessage(), io);
@@ -669,6 +672,37 @@ public class PassRequestExecutor implements Stopable {
         }
 
 
+    }
+
+    private void reportRequest(HttpStream httpStream) {
+        if (!this.monitored || this.requestReported) return;
+        this.requestReported = true;
+        HttpEvent event = new HttpEvent(this.ownerIdentifier, this.rid, HttpEventType.REQ_HEADER);
+        event.setHeaders(this.requestHeaders.copy());
+        event.setHttpStream(httpStream);
+        HttpEventManager.getInstance().enqueue(event);
+    }
+
+    /**
+     * Sends a response the proxy made itself, for a caller that won {@link #claimErrorResponse()},
+     * with the events an upstream's would have.
+     *
+     * @param responseReported a RES_HEADER already told of the upstream's response, which a rewrite
+     *                         rule was still working on: this one is told of as what was sent instead
+     */
+    void answer(HtmlUtil.Page page, HttpStreamWriter out, boolean responseReported) throws IOException {
+        if (this.monitored) {
+            reportRequest(HttpStream.NONE);
+            HttpEvent event = new HttpEvent(this.ownerIdentifier, this.rid,
+                    responseReported ? HttpEventType.RES_REWRITE : HttpEventType.RES_HEADER);
+            event.setHeaders(page.headers().copy());
+            event.setHttpStream(HttpStream.CONTENT_LENGTH);
+            RewritePlan plan = this.rewritePlan;
+            if (responseReported && plan != null) event.setRules(plan.rules());
+            HttpEventManager.getInstance().enqueue(event);
+            Rewriting.sentBody(this.ownerIdentifier, this.rid, HttpStream.Flow.RES, HttpEventType.RES_BODY, page.body());
+        }
+        page.writeTo(out);
     }
 
     private void closeAll(){

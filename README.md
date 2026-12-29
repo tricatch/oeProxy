@@ -252,6 +252,8 @@ ReverseProxyServer.setRewriteRules(null);                     // 규칙 해제
 - 응답을 바꾸는 규칙이 맞는 GET·HEAD 요청은 조건부 헤더를 지우고 보내므로, 캐시가 있어도 규칙이 적용됩니다.
 - 고칠 응답 본문을 모으는 중 업스트림이 끊기거나 정규식이 너무 깊게 재귀하면 연결만 닫지 않고 502(시간 초과는
   504)로 답합니다. `mock` 응답이 늦어지는 동안 업스트림의 유휴 연결이 닫혀도 응답이 사라지지 않습니다.
+- 프록시가 만든 오류 응답도 `RES_HEADER`와 `RES_BODY` 이벤트를 만듭니다. 파싱이나 라우팅 전에 거절한 요청(400, 503)은
+  `REQ_HEADER`도 만듭니다. `--monitor`에도 이제 나옵니다.
 
 ## 0.3.1에서 올릴 때
 
@@ -347,6 +349,9 @@ HttpEventManager.getInstance().removeEventConsumer(consumer);
 - 이벤트 종류(`HttpEventType`): `REQ_HEADER`, `REQ_BODY`, `RES_HEADER`, `RES_BODY`, `WS_FRAME`,
   `REQ_REWRITE`, `RES_REWRITE`(Rewrite 규칙이 바꾼 경우만).
   `event.getRid()`가 같은 요청/응답 이벤트를 묶는 요청 id입니다.
+  프록시가 직접 만든 오류 응답(400, 404, 421, 502, 503, 504)도 `RES_HEADER`와 `RES_BODY`를 만들므로, 실패한
+  요청도 결과까지 보입니다. 업스트림의 `RES_HEADER` 뒤에 Rewrite가 본문을 모으다 실패한 경우에는 `RES_REWRITE`로
+  알립니다. 헤더 한도를 넘는 등 응답 없이 닫은 연결에는 응답 이벤트가 없습니다.
   요청 하나에 `RES_HEADER`는 최종 응답(또는 WebSocket의 101) 한 번입니다. 100, 103 같은 중간 응답은
   이벤트가 없습니다.
 - 헤더 이벤트(`REQ_HEADER`, `RES_HEADER`)는 `event.getHttpStream()`으로 본문 전송 방식

@@ -159,9 +159,19 @@ class RewriteRelayTest {
                 - match: { host: HOST }
                   response: { body: { replace: [ { find: "half", with: "all" } ] } }
                 """);
+        List<HttpEvent> events = new CopyOnWriteArrayList<>();
+        HttpEventConsumer monitor = monitor(events);
+        HttpEventManager.getInstance().addEventConsumer(monitor);
         try (Client client = proxy.client(HOST)) {
             assertThat(client.get(HOST, "/").status()).isEqualTo("HTTP/1.1 502 Bad Gateway");
+            awaitCount(events, HttpEventType.RES_BODY, 1);
+            awaitCount(events, HttpEventType.RES_REWRITE, 1);
+        } finally {
+            HttpEventManager.getInstance().removeEventConsumer(monitor);
         }
+        // The upstream's response stays the one RES_HEADER; what the client got instead follows.
+        assertThat(events.stream().filter(e -> e.getType() == HttpEventType.RES_HEADER)).hasSize(1);
+        assertThat(first(events, HttpEventType.RES_REWRITE).getHeaders().get(0).toString()).contains(" 502 ");
     }
 
     @Test

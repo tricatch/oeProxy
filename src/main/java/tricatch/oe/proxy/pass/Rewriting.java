@@ -142,7 +142,7 @@ final class Rewriting {
         if (!head && monitored) sentBody(owner, rid, HttpStream.Flow.RES, HttpEventType.RES_BODY, body);
     }
 
-    private static void sentBody(String owner, String rid, HttpStream.Flow flow, HttpEventType type, byte[] body) {
+    static void sentBody(String owner, String rid, HttpStream.Flow flow, HttpEventType type, byte[] body) {
         MonitorBodyCollector collector = new MonitorBodyCollector();
         collector.add(body, 0, body.length);
         HttpEvent event = new HttpEvent(owner, rid, type);

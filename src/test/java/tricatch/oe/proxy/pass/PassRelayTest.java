@@ -327,6 +327,59 @@ class PassRelayTest {
         }
     }
 
+    // ── Events of the responses the proxy makes itself ─────────
+
+    /** The events of one exchange: "REQ_HEADER GET / HTTP/1.1", "RES_HEADER HTTP/1.1 502 Bad Gateway", "RES_BODY". */
+    private static List<String> events(String sent, String status) throws Exception {
+        List<String> events = new CopyOnWriteArrayList<>();
+        HttpEventConsumer monitor = new HttpEventConsumer() {
+            @Override
+            public String getClientId() {
+                return ReverseProxyServer.getIdentifierCodec().encode(OWNER);
+            }
+
+            @Override
+            public String getChannelId() {
+                return "proxy-made-responses";
+            }
+
+            @Override
+            public void process(HttpEvent event) {
+                events.add(event.getType() + (event.getHeaders() == null ? "" : " " + event.getHeaders().get(0)));
+            }
+        };
+        HttpEventManager.getInstance().addEventConsumer(monitor);
+        try (Client client = proxy.client(HOST)) {
+            client.send(sent);
+            assertThat(client.read().status()).contains(status);
+            for (int i = 0; i < 50 && !events.contains("RES_BODY"); i++) Thread.sleep(100);
+            Thread.sleep(100); // one too many would come now
+        } finally {
+            HttpEventManager.getInstance().removeEventConsumer(monitor);
+        }
+        return events;
+    }
+
+    @Test
+    void aResponseTheProxyMakes_hasItsEventsToo() throws Exception {
+        String get = "GET / HTTP/1.1\r\nHost: " + HOST + "\r\n\r\n";
+
+        routeAll(proxy.http((in, out, socket) -> head(in))); // closes without an answer
+        assertThat(events(get, " 502 ")).containsExactlyInAnyOrder(
+                "REQ_HEADER GET / HTTP/1.1", "RES_HEADER HTTP/1.1 502 Bad Gateway", "RES_BODY");
+        routeAll(1); // nothing listens there
+        assertThat(events(get, " 502 ")).containsExactlyInAnyOrder(
+                "REQ_HEADER GET / HTTP/1.1", "RES_HEADER HTTP/1.1 502 Bad Gateway", "RES_BODY");
+        assertThat(events(get.replace(HOST, "other.test"), " 404 ")).containsExactlyInAnyOrder(
+                "REQ_HEADER GET / HTTP/1.1", "RES_HEADER HTTP/1.1 404 Not Found", "RES_BODY");
+        // Rejected before it could be parsed, or routed at all.
+        assertThat(events(get.replace("HTTP/1.1", "HTTP/3"), " 400 ")).containsExactlyInAnyOrder(
+                "REQ_HEADER GET / HTTP/3", "RES_HEADER HTTP/1.1 400 Bad Request", "RES_BODY");
+        ReverseProxyServer.clearVirtualHosts(OWNER);
+        assertThat(events(get, " 503 ")).containsExactlyInAnyOrder(
+                "REQ_HEADER GET / HTTP/1.1", "RES_HEADER HTTP/1.1 503 Service Unavailable", "RES_BODY");
+    }
+
     @Test
     void aHostWithTheDefaultPortOrInAnotherCase_findsItsVhost() throws Exception {
         routeAll(proxy.http(always("ok")));

@@ -37,6 +37,8 @@ public class PassResponseExecutor implements Stopable {
     private final long socketGeneration;
 
     private String rid;
+    // Whether a RES_HEADER event told of the current response.
+    private boolean responseReported = false;
 
     public PassResponseExecutor(PassRequestExecutor passRequestExecutor, HttpStreamReader serverIn, HttpStreamWriter clientOut, long socketGeneration){
         this.passRequestExecutor = passRequestExecutor;
@@ -67,6 +69,7 @@ public class PassResponseExecutor implements Stopable {
             while(true) {
 
                 responseHeaderSent = false;
+                responseReported = false;
 
                 // Fresh buffer per response: queued HttpEvent serializes async; reusing one HeaderLines lets the next readHeaders(clear) wipe it first.
                 HeaderLines responseHeaders = new HeaderLines(HTTP.INIT_HEADER_LINES);
@@ -142,6 +145,7 @@ public class PassResponseExecutor implements Stopable {
                     resHeaderEvent.setHeaders(responseHeaders.copy());
                     resHeaderEvent.setHttpStream(response.getBodyStream());
                     HttpEventManager.getInstance().enqueue(resHeaderEvent);
+                    responseReported = true;
                 }
 
                 //write-res-header
@@ -293,7 +297,7 @@ public class PassResponseExecutor implements Stopable {
         try {
             GatewayTimeoutException ex = new GatewayTimeoutException(
                     this.rid, passRequestExecutor.getCurrentHost(), vp.getTarget(), vp.getPath());
-            HtmlUtil.writeGatewayTimeoutResponse(clientOut, ex, passRequestExecutor.getClientHints());
+            passRequestExecutor.answer(HtmlUtil.gatewayTimeout(ex, passRequestExecutor.getClientHints()), clientOut, responseReported);
         } catch (IOException io) {
             // Best-effort courtesy write to a client that may already be gone (e.g. it gave up
             // and disconnected around the same time the upstream timed out) - the stack trace
@@ -310,7 +314,7 @@ public class PassResponseExecutor implements Stopable {
             IOException ioCause = cause instanceof IOException ? (IOException) cause : null;
             BadGatewayException ex = new BadGatewayException(
                     this.rid, passRequestExecutor.getCurrentHost(), vp.getTarget(), vp.getPath(), ioCause);
-            HtmlUtil.writeBadGatewayResponse(clientOut, ex, passRequestExecutor.getClientHints());
+            passRequestExecutor.answer(HtmlUtil.badGateway(ex, passRequestExecutor.getClientHints()), clientOut, responseReported);
         } catch (IOException io) {
             // Same best-effort rationale as writeGatewayTimeoutIfPossible() above.
             logger.error("{}, Failed to write 502 response: {}", this.rid, io.getMessage());

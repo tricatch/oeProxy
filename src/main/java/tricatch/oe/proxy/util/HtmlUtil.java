@@ -6,7 +6,8 @@ import tricatch.oe.proxy.ReverseProxyServer;
 import tricatch.oe.proxy.exception.BadGatewayException;
 import tricatch.oe.proxy.exception.GatewayTimeoutException;
 import tricatch.oe.proxy.exception.RewriteFailedException;
-import tricatch.oe.proxy.http.HTTP;
+import tricatch.oe.proxy.http.io.ByteBuffer;
+import tricatch.oe.proxy.http.io.HeaderLines;
 import tricatch.oe.proxy.http.io.HttpStreamWriter;
 import tricatch.oe.proxy.spi.ClientHints;
 import tricatch.oe.proxy.spi.ErrorPageRenderer;
@@ -18,20 +19,20 @@ public class HtmlUtil {
 
     private static final Logger logger = LoggerFactory.getLogger(HtmlUtil.class);
 
-    public static void writeBadGatewayResponse(HttpStreamWriter out, BadGatewayException ex, ClientHints hints) throws IOException {
+    public static Page badGateway(BadGatewayException ex, ClientHints hints) {
         String html = renderOrNull(r -> r.badGateway(ex, hints));
         if (html == null) {
             html = "<html><body><h1>502 Bad Gateway</h1><p>" + escapeHtml(ex.getMessage()) + "</p></body></html>";
         }
-        writeHtml(out, "HTTP/1.1 502 Bad Gateway\r\n", html);
+        return page("502 Bad Gateway", html);
     }
 
-    public static void writeGatewayTimeoutResponse(HttpStreamWriter out, GatewayTimeoutException ex, ClientHints hints) throws IOException {
+    public static Page gatewayTimeout(GatewayTimeoutException ex, ClientHints hints) {
         String html = renderOrNull(r -> r.gatewayTimeout(ex, hints));
         if (html == null) {
             html = "<html><body><h1>504 Gateway Timeout</h1><p>" + escapeHtml(ex.getMessage()) + "</p></body></html>";
         }
-        writeHtml(out, "HTTP/1.1 504 Gateway Timeout\r\n", html);
+        return page("504 Gateway Timeout", html);
     }
 
     /** The page of the 502 for a rewrite rule that cannot work. */
@@ -40,39 +41,39 @@ public class HtmlUtil {
         return html != null ? html : "<html><body><h1>502 Bad Gateway</h1><p>" + escapeHtml(ex.getMessage()) + "</p></body></html>";
     }
 
-    public static void writeNotFoundVhostResponse(HttpStreamWriter out, String requestHost, String requestPath, ClientHints hints) throws IOException {
+    public static Page notFoundVhost(String requestHost, String requestPath, ClientHints hints) {
         String host = requestHost != null ? requestHost : "";
         String html = renderOrNull(r -> r.notFoundVhost(host, requestPath, hints));
         if (html == null) {
             html = "<html><body><h1>404 Not Found</h1><p>No proxy route configured for " + escapeHtml(host) + "</p></body></html>";
         }
-        writeHtml(out, "HTTP/1.1 404 Not Found\r\n", html);
+        return page("404 Not Found", html);
     }
 
-    public static void writeNoVhostsResponse(HttpStreamWriter out, String clientIp, String identifierHeader, ClientHints hints) throws IOException {
+    public static Page noVhosts(String clientIp, String identifierHeader, ClientHints hints) {
         boolean ipIdentifierEnabled = ReverseProxyServer.isIpIdentifierEnabled();
         String html = renderOrNull(r -> r.noVhosts(clientIp, identifierHeader, ipIdentifierEnabled, hints));
         if (html == null) {
             html = "<html><body><h1>503 Service Unavailable</h1><p>No virtual host configuration is active for this client.</p></body></html>";
         }
-        writeHtml(out, "HTTP/1.1 503 Service Unavailable\r\n", html);
+        return page("503 Service Unavailable", html);
     }
 
     /**
-     * Writes a plain 400 response for a request rejected before routing/upstream connection ever
+     * A plain 400 for a request rejected before routing/upstream connection ever
      * happens (malformed request line, ambiguous Content-Length/Transfer-Encoding framing) — no
      * vhost/routing context exists yet at this point, so unlike the other error pages this isn't
      * templated/branded.
      */
-    public static void writeBadRequestResponse(HttpStreamWriter out, String reason) throws IOException {
+    public static Page badRequest(String reason) {
         String html = "<html><body><h1>400 Bad Request</h1><p>" + escapeHtml(reason) + "</p></body></html>";
-        writeHtml(out, "HTTP/1.1 400 Bad Request\r\n", html);
+        return page("400 Bad Request", html);
     }
 
-    /** Writes a plain 421 for a request whose Host is not the name its connection was opened for. */
-    public static void writeMisdirectedRequestResponse(HttpStreamWriter out, String reason) throws IOException {
+    /** A plain 421 for a request whose Host is not the name its connection was opened for. */
+    public static Page misdirectedRequest(String reason) {
         String html = "<html><body><h1>421 Misdirected Request</h1><p>" + escapeHtml(reason) + "</p></body></html>";
-        writeHtml(out, "HTTP/1.1 421 Misdirected Request\r\n", html);
+        return page("421 Misdirected Request", html);
     }
 
     @FunctionalInterface
@@ -91,15 +92,24 @@ public class HtmlUtil {
         }
     }
 
-    private static void writeHtml(HttpStreamWriter out, String statusLine, String html) throws IOException {
+    /** A response the proxy makes itself; the connection ends after it. */
+    public record Page(HeaderLines headers, byte[] body) {
+
+        public void writeTo(HttpStreamWriter out) throws IOException {
+            out.writeHeaders(headers);
+            out.write(body);
+            out.flush();
+        }
+    }
+
+    private static Page page(String status, String html) {
         byte[] body = html.getBytes(StandardCharsets.UTF_8);
-        out.write(statusLine.getBytes(StandardCharsets.UTF_8));
-        out.write("Content-Type: text/html; charset=utf-8\r\n".getBytes(StandardCharsets.UTF_8));
-        out.write("Connection: close\r\n".getBytes(StandardCharsets.UTF_8));
-        out.write(("Content-Length: " + body.length + "\r\n").getBytes(StandardCharsets.UTF_8));
-        out.write(HTTP.CRLF);
-        out.write(body);
-        out.flush();
+        HeaderLines headers = new HeaderLines(4);
+        for (String line : new String[]{"HTTP/1.1 " + status, "Content-Type: text/html; charset=utf-8",
+                "Connection: close", "Content-Length: " + body.length}) {
+            headers.add(new ByteBuffer(line.getBytes(StandardCharsets.US_ASCII)));
+        }
+        return new Page(headers, body);
     }
 
     private static String escapeHtml(String s) {
