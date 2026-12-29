@@ -3,6 +3,9 @@ package tricatch.oe.proxy.pass;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
+import tricatch.oe.proxy.util.HtmlUtil;
+import tricatch.oe.proxy.spi.ClientHints;
+import tricatch.oe.proxy.exception.RewriteFailedException;
 import tricatch.oe.proxy.ReverseProxyServer;
 import tricatch.oe.proxy.event.HttpEvent;
 import tricatch.oe.proxy.event.HttpEventManager;
@@ -33,6 +36,7 @@ import java.nio.charset.CodingErrorAction;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.util.Set;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
@@ -79,36 +83,79 @@ final class Rewriting {
         return rules.plan(HostNames.serverName(request.getHost()), request.getMethod(), request.getPath());
     }
 
-    /** The URL with {@code plan}'s changes, or as it was with a note why. */
-    record Url(HttpRequest request, String note) {}
-
     /**
      * Changes the request's path and query as {@code plan} says, in {@code headers}' request line and
      * in the returned request, which is the one to route. A target that is not a path ({@code *}) stays.
+     *
+     * @throws RewriteFailedException when a rule makes no usable URL; the request's body is read by then
      */
-    static Url url(RewritePlan plan, HeaderLines headers, HttpRequest request) {
+    static HttpRequest url(RewritePlan plan, HeaderLines headers, HttpRequest request, HttpStreamReader in,
+                           String owner, String rid, boolean monitored) throws IOException {
         String from = request.getPath();
-        if (plan == null || !plan.changesUrl() || !from.startsWith("/")) return new Url(request, null);
+        if (plan == null || !plan.changesUrl() || !from.startsWith("/")) return request;
         String to;
         try {
             to = plan.applyUrl(from);
         } catch (RuntimeException e) {
-            return new Url(request, RewriteRules.N_URL_FAILED);
+            to = "";
         }
-        if (to.equals(from)) return new Url(request, null);
-        if (!to.startsWith("/")) return new Url(request, RewriteRules.N_URL_FAILED);
+        if (to.equals(from)) return request;
+        if (!to.startsWith("/")) {
+            // Read to its end, or closing the connection could cost the client the answer.
+            if (request.getHttpStream() != HttpStream.WEBSOCKET) {
+                RelayBody.relayRequestBody(owner, rid, HttpStream.Flow.REQ, request, in,
+                        new HttpStreamWriter(OutputStream.nullOutputStream()), monitored);
+            }
+            throw new RewriteFailedException(RewriteRules.N_URL_FAILED, plan.rules());
+        }
         headers.set(0, new ByteBuffer((request.getMethod() + " " + to + " " + request.getVersion()).getBytes(StandardCharsets.US_ASCII)));
-        return new Url(request.withPath(to), null);
+        return request.withPath(to);
+    }
+
+    /**
+     * Answers with the 502 for a rule that cannot work; the client connection has to end after it.
+     *
+     * @param mocked the request never went upstream
+     */
+    static void fail(RewriteFailedException e, boolean mocked, boolean head, HttpStreamWriter out, ClientHints hints,
+                     String owner, String rid, boolean monitored) throws IOException {
+        byte[] body = HtmlUtil.rewriteFailedPage(e, hints).getBytes(StandardCharsets.UTF_8);
+        HeaderLines headers = new HeaderLines(4);
+        headers.add(new ByteBuffer(("HTTP/1.1 502 " + REASONS.get(502)).getBytes(StandardCharsets.US_ASCII)));
+        headers.setHeaderLine("Content-Type: text/html; charset=utf-8");
+        headers.setHeaderLine("Connection: close");
+        headers.setHeaderLine("Content-Length: " + body.length);
+        if (monitored) {
+            HttpEvent event = new HttpEvent(owner, rid, HttpEventType.RES_REWRITE);
+            event.setHeaders(headers.copy());
+            event.setRules(e.getRules());
+            event.setNote(e.getCode());
+            event.setMocked(mocked);
+            HttpEventManager.getInstance().enqueue(event);
+        }
+        out.writeHeaders(headers);
+        if (!head) out.write(body, 0, body.length);
+        out.flush();
+        if (!head && monitored) sentBody(owner, rid, HttpStream.Flow.RES, HttpEventType.RES_BODY, body);
+    }
+
+    private static void sentBody(String owner, String rid, HttpStream.Flow flow, HttpEventType type, byte[] body) {
+        MonitorBodyCollector collector = new MonitorBodyCollector();
+        collector.add(body, 0, body.length);
+        HttpEvent event = new HttpEvent(owner, rid, type);
+        event.setBody(collector.toEventBody(flow));
+        event.setHttpStream(HttpStream.CONTENT_LENGTH);
+        HttpEventManager.getInstance().enqueue(event);
     }
 
     /**
      * Changes the request headers as {@code plan} says, for a request whose body is relayed as it
-     * is (a WebSocket upgrade). {@link #request} does the rest. {@code note} is {@link #url}'s.
+     * is (a WebSocket upgrade). {@link #request} does the rest.
      */
-    static void applyToRequest(RewritePlan plan, HeaderLines headers, String note, String owner, String rid, boolean monitored) {
+    static void applyToRequest(RewritePlan plan, HeaderLines headers, String owner, String rid, boolean monitored) {
         if (plan == null || !plan.changesRequest()) return;
         requestHeaders(plan, headers);
-        if (monitored) rewriteEvent(owner, rid, HttpEventType.REQ_REWRITE, headers, plan, note);
+        if (monitored) rewriteEvent(owner, rid, HttpEventType.REQ_REWRITE, headers, plan, null);
     }
 
     private static void requestHeaders(RewritePlan plan, HeaderLines headers) {
@@ -121,17 +168,17 @@ final class Rewriting {
 
     /**
      * Sends the request headers and body upstream with {@code plan}'s changes, in place of writing
-     * {@code headers} and relaying the body as they are. {@code note} is {@link #url}'s.
+     * {@code headers} and relaying the body as they are.
      *
      * @return how the client connection continues
      */
     static HttpStream.Connection request(RewritePlan plan, HeaderLines headers, HttpRequest request,
                                          HttpStreamReader in, HttpStreamWriter out,
-                                         String note, String owner, String rid, boolean monitored) throws IOException {
+                                         String owner, String rid, boolean monitored) throws IOException {
         requestHeaders(plan, headers);
         Relay relay = sink -> RelayBody.relayRequestBody(owner, rid, HttpStream.Flow.REQ, request, in, sink, false);
         if (!plan.changesRequestBody()) {
-            if (monitored) rewriteEvent(owner, rid, HttpEventType.REQ_REWRITE, headers, plan, note);
+            if (monitored) rewriteEvent(owner, rid, HttpEventType.REQ_REWRITE, headers, plan, null);
             out.writeHeaders(headers);
             return RelayBody.relayRequestBody(owner, rid, HttpStream.Flow.REQ, request, in, out, monitored);
         }
@@ -139,7 +186,6 @@ final class Rewriting {
                 request.getContentLength(), plan.requestWhole(), plan.requestReplace(),
                 setsHeader(plan.requestHeaders(), "Content-Encoding"),
                 owner, rid, plan, monitored, HttpEventType.REQ_REWRITE, HttpEventType.REQ_BODY);
-        message.note = note; // one about the body takes its place
         // The body is read before the headers go out: a client waiting for "100 Continue" would
         // wait for nothing (curl gives up waiting after a second and sends it anyway).
         if (message.hasBody) headers.removeHeadersNamed("Expect");
@@ -218,14 +264,14 @@ final class Rewriting {
             try {
                 body = load(plan.responseWhole());
             } catch (NoteException e) {
-                note = e.getMessage();
+                throw new RewriteFailedException(e.getMessage(), plan.rules());
             }
         }
         if (!plan.responseReplace().isEmpty() && body.length > 0) {
             try {
                 body = edit(body, null, headers.getHeaderValueAsString(HTTP.HEADER.CONTENT_TYPE), plan.responseReplace());
             } catch (NoteException e) {
-                note = e.getMessage();
+                note = noteOrFail(e, plan);
             }
         }
         boolean head = "HEAD".equals(request.getMethod());
@@ -251,14 +297,7 @@ final class Rewriting {
         if (!head && !bodyless) {
             out.write(body, 0, body.length);
             out.flush();
-            if (monitored) {
-                MonitorBodyCollector collector = new MonitorBodyCollector();
-                collector.add(body, 0, body.length);
-                HttpEvent event = new HttpEvent(owner, rid, HttpEventType.RES_BODY);
-                event.setBody(collector.toEventBody(HttpStream.Flow.RES));
-                event.setHttpStream(HttpStream.CONTENT_LENGTH);
-                HttpEventManager.getInstance().enqueue(event);
-            }
+            if (monitored) sentBody(owner, rid, HttpStream.Flow.RES, HttpEventType.RES_BODY, body);
         }
         return close;
     }
@@ -307,27 +346,26 @@ final class Rewriting {
 
         HttpStream.Connection send(HttpStreamWriter out, Relay relay) throws IOException {
             if (whole != null) {
-                byte[] body = null;
+                byte[] body;
                 try {
                     body = load(whole);
                 } catch (NoteException e) {
-                    note = e.getMessage();
+                    // Read to its end, or closing the connection could cost the client the answer.
+                    if (flow == HttpStream.Flow.REQ && hasBody) relay.relay(new HttpStreamWriter(OutputStream.nullOutputStream()));
+                    throw new RewriteFailedException(e.getMessage(), plan.rules());
                 }
-                if (body != null) {
-                    // A whole body is not encoded, unless the rule says it is.
-                    if (!replace.isEmpty() && !ruleSetsEncoding) {
-                        try {
-                            body = edit(body, null, contentType(), replace);
-                        } catch (NoteException e) {
-                            note = e.getMessage();
-                        }
+                // A whole body is not encoded, unless the rule says it is.
+                if (!replace.isEmpty() && !ruleSetsEncoding) {
+                    try {
+                        body = edit(body, null, contentType(), replace);
+                    } catch (NoteException e) {
+                        note = noteOrFail(e, plan);
                     }
-                    if (!ruleSetsEncoding) headers.removeHeadersNamed("Content-Encoding");
-                    writeBody(out, body);
-                    // Read the original body to its end, so the connection stays in step.
-                    return hasBody ? relay.relay(new HttpStreamWriter(OutputStream.nullOutputStream())) : HttpStream.Connection.KEEP_ALIVE;
                 }
-                if (replace.isEmpty()) return asIs(out, relay);
+                if (!ruleSetsEncoding) headers.removeHeadersNamed("Content-Encoding");
+                writeBody(out, body);
+                // Read the original body to its end, so the connection stays in step.
+                return hasBody ? relay.relay(new HttpStreamWriter(OutputStream.nullOutputStream())) : HttpStream.Connection.KEEP_ALIVE;
             }
             // Edit the message's own body.
             if (!hasBody) return asIs(out, relay);
@@ -360,8 +398,9 @@ final class Rewriting {
                 headers.removeHeadersNamed("Content-Encoding");
                 writeBody(out, edited);
             } catch (NoteException e) {
+                if (flow == HttpStream.Flow.REQ && RULE_ERRORS.contains(e.getMessage())) bodyEvent(body);
+                note = noteOrFail(e, plan);
                 // Sent as it was received: framing, encoding and all.
-                note = e.getMessage();
                 writeHeaders(out);
                 out.write(raw, 0, raw.length);
                 out.flush();
@@ -395,13 +434,7 @@ final class Rewriting {
         }
 
         private void bodyEvent(byte[] body) {
-            if (!monitored) return;
-            MonitorBodyCollector collector = new MonitorBodyCollector();
-            collector.add(body, 0, body.length);
-            HttpEvent event = new HttpEvent(owner, rid, bodyType);
-            event.setBody(collector.toEventBody(flow));
-            event.setHttpStream(HttpStream.CONTENT_LENGTH);
-            HttpEventManager.getInstance().enqueue(event);
+            if (monitored) sentBody(owner, rid, flow, bodyType, body);
         }
 
         private String contentType() {
@@ -455,7 +488,7 @@ final class Rewriting {
             return bytes;
         } catch (CharacterCodingException e) {
             // A replacement put in a character the charset does not have.
-            throw new NoteException(RewriteRules.N_REPLACE_FAILED);
+            throw new NoteException(RewriteRules.N_BODY_CHARSET);
         }
     }
 
@@ -666,6 +699,16 @@ final class Rewriting {
         public void flush() throws IOException {
             out.flush();
         }
+    }
+
+    /** The notes that say the rule itself cannot work. */
+    private static final Set<String> RULE_ERRORS = Set.of(RewriteRules.N_FILE_ACCESS, RewriteRules.N_FILE_SIZE,
+            RewriteRules.N_FILE_READ, RewriteRules.N_REPLACE_FAILED);
+
+    /** {@code e}'s code to go on with, or an exception when the rule is at fault. */
+    private static String noteOrFail(NoteException e, RewritePlan plan) throws RewriteFailedException {
+        if (RULE_ERRORS.contains(e.getMessage())) throw new RewriteFailedException(e.getMessage(), plan.rules());
+        return e.getMessage();
     }
 
     /** A rule's change that was not made; the message is the note's code. */

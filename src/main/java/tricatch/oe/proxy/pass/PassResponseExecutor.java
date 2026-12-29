@@ -4,6 +4,7 @@ import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import tricatch.oe.proxy.exception.BadGatewayException;
 import tricatch.oe.proxy.exception.GatewayTimeoutException;
+import tricatch.oe.proxy.exception.RewriteFailedException;
 import tricatch.oe.proxy.http.HTTP;
 import tricatch.oe.proxy.http.io.*;
 import tricatch.oe.proxy.event.HttpEvent;
@@ -191,6 +192,16 @@ public class PassResponseExecutor implements Stopable {
                 LockSupport.unpark(this.passRequestExecutor.getThread());
             }
 
+        } catch (RewriteFailedException e) {
+            // Before anything of the response went to the client; the connections end here.
+            logger.warn("{}, {}", this.rid, e.getMessage());
+            if (!isCurrentGeneration() || !passRequestExecutor.claimErrorResponse()) return;
+            try {
+                Rewriting.fail(e, false, false, clientOut, passRequestExecutor.getClientHints(),
+                        passRequestExecutor.getOwnerIdentifier(), this.rid, passRequestExecutor.isMonitored());
+            } catch (IOException io) {
+                logger.error("{}, Failed to write 502 response: {}", this.rid, io.getMessage());
+            }
         } catch (SocketTimeoutException e) {
             if (endIfNoRequestIsWaiting()) return;
             logger.error(this.passRequestExecutor.getUid() + ", " + e.getMessage());

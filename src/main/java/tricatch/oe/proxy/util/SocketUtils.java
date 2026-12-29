@@ -60,7 +60,7 @@ public class SocketUtils {
                 } catch (IOException e) {
                     throw new IOException(name + " cannot be reached: " + e.getMessage(), e);
                 }
-                openTunnel(socket, name, host, port, connectTimeout);
+                openTunnel(socket, name, host, port, connectTimeout == 0 ? 0 : Math.max(connectTimeout, CONNECT_ANSWER_TIMEOUT_MS));
                 socket.setSoTimeout(readTimeout);
             }
         } catch (IOException e) {
@@ -69,6 +69,12 @@ public class SocketUtils {
         }
         return socket;
     }
+
+    /**
+     * How long a proxy may take to answer a CONNECT, when the connect timeout is not longer (or 0, no
+     * limit): it looks the name up, checks its rules and connects to the backend first.
+     */
+    static final int CONNECT_ANSWER_TIMEOUT_MS = 10_000;
 
     /** The longest answer to a CONNECT that is read. */
     private static final int MAX_CONNECT_ANSWER = 16 * 1024;

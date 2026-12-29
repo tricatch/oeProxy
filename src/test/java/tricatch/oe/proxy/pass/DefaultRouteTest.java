@@ -9,6 +9,7 @@ import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import tricatch.oe.proxy.ReverseProxyServer;
+import tricatch.oe.proxy.util.SocketUtils;
 import tricatch.oe.proxy.spi.DefaultRoute;
 
 import javax.net.ssl.SSLContext;
@@ -185,6 +186,17 @@ class DefaultRouteTest {
         ReverseProxyServer.setUpstreamProxyResolver((host, port) -> { throw new IllegalStateException("broken"); });
         route(vhost("dev.example.test", "http://127.0.0.1:" + proxy.http(always("direct")), "/**"));
         assertThat(get("dev.example.test", "dev.example.test").status()).contains(" 502 ");
+    }
+
+    @Test
+    void aProxyMayTakeLongerToAnswerThanToConnectTo() throws Exception {
+        int slow = proxy.http((in, out, socket) -> {
+            head(in);
+            Thread.sleep(900);
+            out.write("HTTP/1.1 200 OK\r\n\r\n".getBytes(StandardCharsets.ISO_8859_1));
+            out.flush();
+        });
+        SocketUtils.createHttp("backend.invalid", 80, 300, 300, false, at(slow)).close();
     }
 
     @Test

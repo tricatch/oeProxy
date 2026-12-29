@@ -22,6 +22,7 @@ import tricatch.oe.proxy.server.VirtualPath;
 import tricatch.oe.proxy.exception.BadGatewayException;
 import tricatch.oe.proxy.exception.MisdirectedRequestException;
 import tricatch.oe.proxy.exception.NotFoundVhostException;
+import tricatch.oe.proxy.exception.RewriteFailedException;
 import tricatch.oe.proxy.spi.ClientHints;
 import tricatch.oe.proxy.spi.DefaultRoute;
 import tricatch.oe.proxy.spi.UpstreamProxyResolver;
@@ -437,8 +438,7 @@ public class PassRequestExecutor implements Stopable {
                     continue;
                 }
                 // Also before routing: a vhost's locations see the changed path.
-                Rewriting.Url url = Rewriting.url(plan, requestHeaders, httpRequest);
-                httpRequest = url.request();
+                httpRequest = Rewriting.url(plan, requestHeaders, httpRequest, clientIn, this.ownerIdentifier, rid, this.monitored);
 
                 String vhostKey = HostNames.vhostKey(this.virtualHosts, httpRequest.getHost());
                 VirtualPath virtualPath;
@@ -523,9 +523,9 @@ public class PassRequestExecutor implements Stopable {
                 // A changed request writes its own headers and body; an upgrade's frames are relayed as they are.
                 HttpStream.Connection rewritten = null;
                 if (this.rewritePlan != null && this.rewritePlan.changesRequest() && !this.webSocketRequest) {
-                    rewritten = Rewriting.request(this.rewritePlan, requestHeaders, httpRequest, clientIn, serverOut, url.note(), this.ownerIdentifier, rid, this.monitored);
+                    rewritten = Rewriting.request(this.rewritePlan, requestHeaders, httpRequest, clientIn, serverOut, this.ownerIdentifier, rid, this.monitored);
                 } else {
-                    Rewriting.applyToRequest(this.rewritePlan, requestHeaders, url.note(), this.ownerIdentifier, rid, this.monitored);
+                    Rewriting.applyToRequest(this.rewritePlan, requestHeaders, this.ownerIdentifier, rid, this.monitored);
                     //write-req-header
                     serverOut.writeHeaders(requestHeaders);
                 }
@@ -585,6 +585,16 @@ public class PassRequestExecutor implements Stopable {
                 }
             } catch (IOException io) {
                 logger.error("{}, Failed to write 502 response: {}", uid, io.getMessage(), io);
+            }
+        } catch (RewriteFailedException e) {
+            // Before anything of this request went upstream.
+            logger.warn("{}, {}", rid, e.getMessage());
+            try {
+                if (clientOut != null && claimErrorResponse()) {
+                    Rewriting.fail(e, true, "HEAD".equalsIgnoreCase(this.currentMethod), clientOut, this.clientHints, this.ownerIdentifier, rid, this.monitored);
+                }
+            } catch (IOException io) {
+                logger.error("{}, Failed to write 502 response: {}", uid, io.getMessage());
             }
         } catch (SocketTimeoutException e){
             if (awaitingResponse) logger.error( uid + ", " + e.getMessage());

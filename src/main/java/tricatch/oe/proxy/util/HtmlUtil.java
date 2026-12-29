@@ -5,6 +5,7 @@ import org.slf4j.LoggerFactory;
 import tricatch.oe.proxy.ReverseProxyServer;
 import tricatch.oe.proxy.exception.BadGatewayException;
 import tricatch.oe.proxy.exception.GatewayTimeoutException;
+import tricatch.oe.proxy.exception.RewriteFailedException;
 import tricatch.oe.proxy.http.HTTP;
 import tricatch.oe.proxy.http.io.HttpStreamWriter;
 import tricatch.oe.proxy.spi.ClientHints;
@@ -31,6 +32,12 @@ public class HtmlUtil {
             html = "<html><body><h1>504 Gateway Timeout</h1><p>" + escapeHtml(ex.getMessage()) + "</p></body></html>";
         }
         writeHtml(out, "HTTP/1.1 504 Gateway Timeout\r\n", html);
+    }
+
+    /** The page of the 502 for a rewrite rule that cannot work. */
+    public static String rewriteFailedPage(RewriteFailedException ex, ClientHints hints) {
+        String html = renderOrNull(r -> r.rewriteFailed(ex, hints));
+        return html != null ? html : "<html><body><h1>502 Bad Gateway</h1><p>" + escapeHtml(ex.getMessage()) + "</p></body></html>";
     }
 
     public static void writeNotFoundVhostResponse(HttpStreamWriter out, String requestHost, String requestPath, ClientHints hints) throws IOException {

@@ -63,7 +63,8 @@ import java.util.regex.Pattern;
  * {@code replace} edits the whole body when the rule sets one, else the original body: the proxy
  * reads it (up to {@link #MAX_BODY}), undoes a gzip or deflate {@code Content-Encoding}, decodes it
  * with the {@code Content-Type} charset (UTF-8 by default) and sends the result uncompressed. A
- * body it cannot edit (larger, another encoding, not text) is sent as it was, with a note.
+ * body it cannot edit (larger, another encoding, not text) is sent as it was, with a note. A rule that cannot work at all
+ * (a file that cannot be read, a regex group that does not exist) makes the answer a 502.
  * Every enabled rule that matches a request applies, in document order (see {@link RewritePlan}).
  * Rules match the URL as received; a changed one then picks the vhost location. The host stays.
  * The framing headers ({@link #PROTECTED_HEADERS}) cannot be changed: the proxy sets them itself.
@@ -144,7 +145,9 @@ public final class RewriteRules {
     public static final int MAX_DELAY_MS = 120_000;
 
     // Notes of a REQ_REWRITE or RES_REWRITE event (HttpEvent.getNote()): why a change was not made. Stable codes.
-    /** The changed URL does not start with {@code /}, or a regex replacement of it failed: it was sent as it was. */
+    // The rule itself is at fault for the first five: the client gets a 502 (RewriteFailedException). With the
+    // others the message cannot be edited, which says nothing about the rule: it was sent as it was.
+    /** The changed URL does not start with {@code /}, or a regex replacement of it failed. */
     public static final String N_URL_FAILED = "url.failed";
     /** {@code body.file} is set but file access is off ({@code ReverseProxyServer.setRewriteFileAccess}). */
     public static final String N_FILE_ACCESS = "file.access";
@@ -152,14 +155,16 @@ public final class RewriteRules {
     public static final String N_FILE_SIZE = "file.size";
     /** {@code body.file} could not be read. */
     public static final String N_FILE_READ = "file.read";
+    /** A regex replacement failed on a body (a group its {@code with} names does not exist). */
+    public static final String N_REPLACE_FAILED = "replace.failed";
     /** The body to edit is larger than {@link #MAX_BODY}: it was sent as it was. */
     public static final String N_BODY_SIZE = "body.size";
     /** The body to edit has a Content-Encoding other than gzip or deflate: it was sent as it was. */
     public static final String N_BODY_ENCODING = "body.encoding";
     /** The body to edit is not text in its charset: it was sent as it was. */
     public static final String N_BODY_BINARY = "body.binary";
-    /** A regex replacement failed on this body (a group its {@code with} names does not exist): the body was sent as it was. */
-    public static final String N_REPLACE_FAILED = "replace.failed";
+    /** A replacement puts in a character the body's charset does not have: it was sent as it was. */
+    public static final String N_BODY_CHARSET = "body.charset";
     /** The body to edit ended before its chunked framing did: it was sent as it was. */
     public static final String N_BODY_READ = "body.read";
 

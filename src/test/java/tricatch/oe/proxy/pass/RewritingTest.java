@@ -89,7 +89,7 @@ class RewritingTest {
         assertThat(note(() -> Rewriting.edit(utf8("a"), null, null, group))).isEqualTo(RewriteRules.N_REPLACE_FAILED);
         // A character the charset does not have.
         List<RewriteRule.Replace> korean = List.of(new RewriteRule.Replace("a", "한", false));
-        assertThat(note(() -> Rewriting.edit(utf8("a"), null, "text/plain; charset=ISO-8859-1", korean))).isEqualTo(RewriteRules.N_REPLACE_FAILED);
+        assertThat(note(() -> Rewriting.edit(utf8("a"), null, "text/plain; charset=ISO-8859-1", korean))).isEqualTo(RewriteRules.N_BODY_CHARSET);
     }
 
     @Test

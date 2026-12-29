@@ -145,6 +145,7 @@ new DefaultRoute("example.com", 443, 300_000, company);         // 기본 경로
   허용하지 않는 프록시에서는 502가 됩니다. 프록시 인증(407)은 지원하지 않습니다.
 - 백엔드의 이름은 여기서 찾지 않고 프록시에 그대로 보냅니다. 주소를 알 수 없으므로 인증서를 항상 검증하고
   (`setTrustInternalCertEnabled`는 적용되지 않음), `setInternalOnlyUpstream(true)`(기본값)이면 접속하지 않고 502로 답합니다.
+- 프록시의 `CONNECT` 응답은 10초까지 기다립니다(연결 타임아웃이 더 길면 그 시간까지). 프록시에 접속하는 시간은 따로 셉니다.
 - 프록시에 접속할 수 없거나 프록시가 거절하면 이유를 담은 502로 답하며, 직접 접속으로 바꾸지 않습니다.
 - 요청마다 묻고, 답이 바뀌면 유지 중이던 업스트림 연결을 새로 엽니다. 콜백은 이름 조회 없이 빨리 끝나야 합니다.
 
@@ -201,14 +202,17 @@ ReverseProxyServer.setRewriteRules(null);                     // 규칙 해제
 - `url`과 `query`는 라우팅 전에 적용됩니다. 규칙의 `match`는 받은 그대로의 경로로 판단하고, vhost의 location은
   바뀐 경로로 고릅니다. 호스트는 바꿀 수 없습니다. `query`의 이름과 값은 프록시가 퍼센트 인코딩하고, 같은 이름이
   여러 개면 첫 자리에 하나만 남깁니다. 나머지 파라미터는 받은 그대로입니다. `url.replace`의 결과에 공백, `#`,
-  ASCII가 아닌 글자가 있으면 인코딩합니다. 결과가 `/`로 시작하지 않거나 정규식 그룹이 없으면 URL을 바꾸지 않고
-  `REQ_REWRITE`의 note(`N_URL_FAILED`)로 알립니다. WebSocket 업그레이드 요청에도 적용됩니다.
+  ASCII가 아닌 글자가 있으면 인코딩합니다. WebSocket 업그레이드 요청에도 적용됩니다.
 - `replace`는 본문 전체를 정한 규칙이 있으면 그 본문에, 없으면 원래 본문에 적용됩니다. 원래 본문을 고칠
   때는 본문을 끝까지(16MB까지, `MAX_BODY`) 모은 뒤 chunked 틀과 gzip·deflate 압축을 풀고,
   `Content-Type`의 charset(없으면 UTF-8)으로 읽어 바꾼 다음, 압축 없이 `Content-Length`를 붙여 보냅니다.
   응답 본문을 고치는 요청은 `Accept-Encoding`을 `gzip, deflate`로 바꿔 보냅니다(br·zstd는 풀 수 없음).
-- 고칠 수 없는 본문(16MB 초과, 다른 압축, 텍스트가 아님, 정규식 그룹 오류)은 받은 그대로 보내고 이유를
+- 고칠 수 없는 본문(16MB 초과, 다른 압축, 텍스트가 아님, 바꿀 글자가 charset에 없음)은 받은 그대로 보내고 이유를
   note로 남깁니다. 16MB를 넘는 chunked 본문은 모아 둔 부분부터 그대로 이어서 보냅니다.
+- 규칙이 잘못되어 바꿀 수 없으면 원래 메시지 대신 502로 답하고 연결을 닫습니다: `body.file`을 읽을 수 없거나
+  16MB를 넘거나 파일 접근이 꺼져 있음, `with`의 정규식 그룹이 없음, 바꾼 URL이 `/`로 시작하지 않음. URL과 요청
+  본문의 오류이면 요청을 업스트림에 보내지 않습니다. 이유는 `RES_REWRITE`의 note에 있고(보내지 않았으면
+  `isMocked()`도 true), 페이지는 `ErrorPageRenderer.rewriteFailed`로 바꿀 수 있습니다.
 - 요청 본문을 바꿀 때는 본문을 먼저 받은 뒤 헤더를 보내므로 `Expect: 100-continue`를 지웁니다(curl은
   1초 기다린 뒤 본문을 보냅니다).
 - `Content-Length`, `Transfer-Encoding`, `Connection`, `Upgrade`는 바꿀 수 없습니다(`PROTECTED_HEADERS`).
@@ -229,7 +233,7 @@ ReverseProxyServer.setRewriteRules(null);                     // 규칙 해제
   모르므로 애플리케이션이 코드를 자기 메시지로 바꿔 보여 줍니다.
 - 모니터 이벤트: 규칙이 무언가를 바꾸면 `REQ_REWRITE`(바뀐 요청 줄과 헤더)와 `RES_REWRITE`(바뀐 응답 헤더)가
   더해집니다. `getRules()`는 적용된 규칙 이름, `RES_REWRITE`의 `getNote()`는 본문을 바꾸지 못한 이유
-  (`RewriteRules.N_*`) 또는 null입니다. URL과 요청 본문에 대한 이유는 `REQ_REWRITE`의 `getNote()`에 있습니다.
+  (`RewriteRules.N_*`) 또는 null입니다. 요청 본문을 그대로 보낸 이유는 `REQ_REWRITE`의 `getNote()`에 있습니다.
   `REQ_HEADER`/`RES_HEADER`는 계속 받은 그대로의 헤더이고, 본문을 바꾼 메시지의 `REQ_BODY`/`RES_BODY`는
   보낸 본문(압축 없음)입니다.
 

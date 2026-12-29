@@ -177,8 +177,12 @@ class RewriteRelayTest {
         HttpEventConsumer monitor = monitor(events);
         HttpEventManager.getInstance().addEventConsumer(monitor);
         try (Client client = proxy.client(HOST)) {
-            assertThat(client.get(HOST, "/").body()).as("file access is off by default").isEqualTo("upstream");
-            ReverseProxyServer.setRewriteFileAccess(true);
+            Response off = client.get(HOST, "/");
+            assertThat(off.status()).as("file access is off by default").contains(" 502 ");
+            assertThat(off.body()).contains("from file").contains(RewriteRules.N_FILE_ACCESS);
+        }
+        ReverseProxyServer.setRewriteFileAccess(true);
+        try (Client client = proxy.client(HOST)) {
             assertThat(client.get(HOST, "/").body()).isEqualTo("{\"from\":\"file\"}");
             awaitCount(events, HttpEventType.RES_REWRITE, 2);
         } finally {
@@ -574,17 +578,68 @@ class RewriteRelayTest {
         HttpEventManager.getInstance().addEventConsumer(monitor);
         try (Client client = proxy.client(HOST)) {
             assertThat(client.get(HOST, "/v1/a?token=s&x=1").body()).isEqualTo("two GET /v2/a?x=1&debug=1 HTTP/1.1");
-            assertThat(client.get(HOST, "/bad").body()).isEqualTo("one GET /bad HTTP/1.1");
-            assertThat(client.get(HOST, "/slash").body()).isEqualTo("one GET /slash HTTP/1.1");
             assertThat(client.get(HOST, "/other").body()).isEqualTo("one GET /other HTTP/1.1");
-            awaitCount(events, HttpEventType.REQ_REWRITE, 3);
+            for (String bad : List.of("/bad", "/slash")) {
+                try (Client c = proxy.client(HOST)) {
+                    assertThat(c.get(HOST, bad).status()).contains(" 502 ");
+                }
+            }
+            awaitCount(events, HttpEventType.RES_REWRITE, 2);
         } finally {
             HttpEventManager.getInstance().removeEventConsumer(monitor);
         }
         assertThat(first(events, HttpEventType.REQ_HEADER).getHeaders().toString()).contains("GET /v1/a?token=s&x=1 ");
         assertThat(first(events, HttpEventType.REQ_REWRITE).getHeaders().toString()).contains("GET /v2/a?x=1&debug=1 ");
-        assertThat(events.stream().filter(e -> e.getType() == HttpEventType.REQ_REWRITE).map(HttpEvent::getNote).toList())
-                .containsExactly(null, RewriteRules.N_URL_FAILED, RewriteRules.N_URL_FAILED);
+        assertThat(events.stream().filter(e -> e.getType() == HttpEventType.REQ_REWRITE)).hasSize(1);
+        assertThat(events.stream().filter(e -> e.getType() == HttpEventType.RES_REWRITE)).hasSize(2)
+                .allSatisfy(e -> {
+                    assertThat(e.getNote()).isEqualTo(RewriteRules.N_URL_FAILED);
+                    assertThat(e.isMocked()).as("never sent upstream").isTrue();
+                });
+    }
+
+    @Test
+    void aRuleThatCannotWork_isA502_andItsRequestStaysHere() throws Exception {
+        List<String> reached = new CopyOnWriteArrayList<>();
+        routeAll(proxy.http((in, out, socket) -> {
+            for (String head; !(head = head(in)).isEmpty(); ) {
+                reached.add(head.lines().findFirst().orElse(""));
+                reply(out, "aaa");
+            }
+        }));
+        ReverseProxyServer.setRewriteFileAccess(true);
+        rules("""
+                - match: { host: HOST, path: /req-file }
+                  request: { body: { file: 'FILE' } }
+                - match: { host: HOST, path: /req-group }
+                  request: { body: { replace: [ { find: "a", with: "$1", regex: true } ] } }
+                - match: { host: HOST, path: /res-file }
+                  response: { status: 200, body: { file: 'FILE' } }
+                - match: { host: HOST, path: /res-group }
+                  response: { body: { replace: [ { find: "a", with: "$1", regex: true } ] } }
+                - match: { host: HOST, path: /mock }
+                  response: { mock: true, body: { file: 'FILE' } }
+                """.replace("FILE", dir.resolve("gone.json").toAbsolutePath().toString().replace("\\", "/")));
+        List<HttpEvent> events = new CopyOnWriteArrayList<>();
+        HttpEventConsumer monitor = monitor(events);
+        HttpEventManager.getInstance().addEventConsumer(monitor);
+        try {
+            for (String path : List.of("/req-file", "/req-group", "/res-file", "/res-group", "/mock")) {
+                try (Client client = proxy.client(HOST)) {
+                    client.send("POST " + path + " HTTP/1.1\r\nHost: " + HOST + "\r\nContent-Length: 3\r\n\r\naaa");
+                    Response r = client.read();
+                    assertThat(r.status()).as(path).contains(" 502 ");
+                    assertThat(r.body()).as(path).contains("Rewrite rule failed");
+                    assertThat(client.in.read()).as(path).isEqualTo(-1);
+                }
+            }
+            awaitCount(events, HttpEventType.RES_REWRITE, 5);
+        } finally {
+            HttpEventManager.getInstance().removeEventConsumer(monitor);
+        }
+        assertThat(reached).filteredOn(l -> l.contains("/req-") || l.contains("/mock")).isEmpty();
+        assertThat(events.stream().filter(e -> e.getType() == HttpEventType.RES_REWRITE).map(e -> e.getNote() + " " + e.isMocked()).toList())
+                .containsExactly("file.read true", "replace.failed true", "file.read false", "replace.failed false", "file.read true");
     }
 
     @Test
