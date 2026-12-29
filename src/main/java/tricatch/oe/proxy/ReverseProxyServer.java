@@ -12,6 +12,7 @@ import org.yaml.snakeyaml.representer.Representer;
 import tricatch.oe.proxy.cfg.Config;
 import tricatch.oe.proxy.cfg.VirtualHost;
 import tricatch.oe.proxy.exception.ConfigException;
+import tricatch.oe.proxy.exception.ListenException;
 import tricatch.oe.proxy.exception.NotFoundProxyVirtualHostsException;
 import tricatch.oe.proxy.server.VirtualHosts;
 import tricatch.oe.proxy.spi.DefaultRouteResolver;
@@ -271,7 +272,7 @@ public class ReverseProxyServer {
     private static Config config = null;
     private static SSLContext sslContext = null;
     // One HTTPS listener per bind address (a single one on every interface by default).
-    private static final java.util.List<SSLPassServer> sslPassServers = new java.util.ArrayList<>();
+    private static volatile java.util.List<SSLPassServer> sslPassServers = java.util.List.of();
 
     static {
 
@@ -323,6 +324,14 @@ public class ReverseProxyServer {
         }
     }
 
+    /**
+     * Opens the HTTPS listeners, closing those of an earlier start first. When this returns, every
+     * bind address is listening.
+     *
+     * @throws tricatch.oe.proxy.exception.ListenException when one of them cannot be opened; none is
+     *         open then, those of the earlier start included
+     * @throws NotReadyCaException when the CA files are missing; an earlier start's listeners stay
+     */
     public static synchronized void startSslPassServer() throws ConfigException, InterruptedException {
 
         initSslContext();
@@ -344,7 +353,7 @@ public class ReverseProxyServer {
                     break;
                 }
             }
-            sslPassServers.clear();
+            sslPassServers = java.util.List.of();
 
         } else {
 
@@ -355,11 +364,26 @@ public class ReverseProxyServer {
         java.util.List<java.net.InetAddress> addresses = bindAddresses;
         java.util.List<java.net.InetAddress> targets = new java.util.ArrayList<>(addresses);
         if (targets.isEmpty()) targets.add(null);
+        java.util.List<SSLPassServer> opened = new java.util.ArrayList<>();
         for (java.net.InetAddress address : targets) {
             SSLPassServer s = new SSLPassServer(address);
-            sslPassServers.add(s);
-            serverExecutor.execute(s);
+            try {
+                s.open();
+            } catch (IOException e) {
+                for (SSLPassServer o : opened) o.stop();
+                throw new ListenException("cannot listen on " + (address == null ? "" : address.getHostAddress() + " ")
+                        + "port " + config.getHttps().getPort() + ": " + e.getMessage(), e);
+            }
+            opened.add(s);
         }
+        sslPassServers = java.util.List.copyOf(opened);
+        for (SSLPassServer s : opened) serverExecutor.execute(s);
+    }
+
+    /** Whether the listeners of the last {@link #startSslPassServer()} are open. */
+    public static boolean isListening() {
+        java.util.List<SSLPassServer> servers = sslPassServers;
+        return !servers.isEmpty() && servers.stream().allMatch(s -> s.getRunState() == RunState.RUNNING);
     }
 
 

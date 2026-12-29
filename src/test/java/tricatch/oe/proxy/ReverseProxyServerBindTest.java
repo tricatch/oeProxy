@@ -3,6 +3,7 @@ package tricatch.oe.proxy;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
+import tricatch.oe.proxy.exception.ListenException;
 import tricatch.oe.proxy.standalone.CaGenerator;
 
 import java.net.Inet4Address;
@@ -67,6 +68,40 @@ class ReverseProxyServerBindTest {
                 .isInstanceOf(java.io.IOException.class);
         } finally {
             ReverseProxyServer.getConfig().getHttps().setPort(ReverseProxyServer.HTTPS_PORT);
+        }
+    }
+
+    @Test
+    void aPortThatCannotBeOpened_isReported_andNothingListens() throws Exception {
+        new CaGenerator().generate(dir, "Bind Test CA", true);
+        ReverseProxyServer.setCaFiles(dir.resolve("ca.cer"), dir.resolve("ca.pfx"), "");
+        InetAddress lo = InetAddress.getByName("127.0.0.1"), other = InetAddress.getByName("127.0.0.2");
+        var https = ReverseProxyServer.getConfig().getHttps();
+        int port = freePort();
+        try (ServerSocket taken = new ServerSocket(0, 1, lo)) {
+            https.setPort(taken.getLocalPort());
+            ReverseProxyServer.setBindAddresses(lo);
+            assertThatThrownBy(ReverseProxyServer::startSslPassServer).isInstanceOf(ListenException.class)
+                    .hasMessageContaining("127.0.0.1 port " + taken.getLocalPort());
+            assertThat(ReverseProxyServer.isListening()).isFalse();
+
+            // Listening as soon as the start returns.
+            https.setPort(port);
+            ReverseProxyServer.startSslPassServer();
+            assertThat(ReverseProxyServer.isListening()).isTrue();
+            new Socket(lo, port).close();
+
+            // A restart that fails leaves neither the earlier listener nor half of the new ones.
+            https.setPort(taken.getLocalPort());
+            if (System.getProperty("os.name").startsWith("Windows")) ReverseProxyServer.setBindAddresses(other, lo);
+            assertThatThrownBy(ReverseProxyServer::startSslPassServer).isInstanceOf(ListenException.class);
+            assertThat(ReverseProxyServer.isListening()).isFalse();
+            assertThatThrownBy(() -> new Socket(lo, port)).isInstanceOf(java.io.IOException.class);
+            if (System.getProperty("os.name").startsWith("Windows")) {
+                assertThatThrownBy(() -> new Socket(other, taken.getLocalPort())).isInstanceOf(java.io.IOException.class);
+            }
+        } finally {
+            https.setPort(ReverseProxyServer.HTTPS_PORT);
         }
     }
 

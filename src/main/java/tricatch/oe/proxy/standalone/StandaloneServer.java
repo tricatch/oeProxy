@@ -4,13 +4,10 @@ import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import tricatch.oe.proxy.ReverseProxyServer;
 import tricatch.oe.proxy.exception.ConfigException;
+import tricatch.oe.proxy.exception.ListenException;
 import tricatch.oe.proxy.event.HttpEventManager;
 import tricatch.oe.proxy.server.VirtualHosts;
 
-import java.io.IOException;
-import java.net.BindException;
-import java.net.InetSocketAddress;
-import java.net.ServerSocket;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.concurrent.CountDownLatch;
@@ -67,16 +64,12 @@ public class StandaloneServer {
             logger.info("monitor ({}): printing requests to stdout", options.getMonitorLevel().name().toLowerCase(java.util.Locale.ROOT));
         }
 
-        // SSLPassServer runs on an executor thread (see startSslPassServer()), so a bind failure
-        // there only gets logged, never thrown back to this caller - probe the port ourselves
-        // first so an occupied/privileged port is reported as the one-line startup error the CLI
-        // contract requires, not silence.
-        probePort(ReverseProxyServer.HTTPS_PORT);
-
         Runtime.getRuntime().addShutdownHook(new Thread(() -> logger.info("stopping")));
 
         try {
             ReverseProxyServer.startSslPassServer();
+        } catch (ListenException e) {
+            throw new OeProxyConfigException(e.getMessage() + permissionHint(e), e);
         } catch (ConfigException e) {
             throw new OeProxyConfigException(e.getMessage(), e);
         } catch (InterruptedException e) {
@@ -114,21 +107,10 @@ public class StandaloneServer {
         }
     }
 
-    private void probePort(int port) throws OeProxyConfigException {
-        try (ServerSocket socket = new ServerSocket()) {
-            socket.setReuseAddress(true);
-            socket.bind(new InetSocketAddress(port));
-        } catch (BindException e) {
-            throw new OeProxyConfigException("port " + port + " is not available: " + e.getMessage() + permissionHint(e), e);
-        } catch (IOException e) {
-            throw new OeProxyConfigException("port " + port + " is not available: " + e.getMessage(), e);
-        }
-    }
-
     // java.net reports a privileged-port bind refusal as a BindException whose message contains
     // "Permission denied" (Linux/macOS) - detect that case only, so the hint never fires for an
     // ordinary "Address already in use".
-    private String permissionHint(BindException e) {
+    private String permissionHint(ListenException e) {
         String message = e.getMessage();
         if (message != null && message.toLowerCase().contains("permission denied")) {
             return " (ports below 1024 may need administrator/root privileges)";

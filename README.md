@@ -30,6 +30,10 @@ ReverseProxyServer.setErrorPageRenderer(new MyErrorPageRenderer());
 ReverseProxyServer.startSslPassServer();
 ```
 
+`startSslPassServer()`는 포트를 연 뒤에 돌아옵니다. 포트를 다른 프로그램이 쓰고 있는 등 바인딩 주소를 하나라도 열지
+못하면 `ListenException`(`ConfigException`의 하위 클래스)을 던지고, 이전에 시작한 것까지 포함해 아무 리스너도 남기지
+않습니다. 지금 열려 있는지는 `ReverseProxyServer.isListening()`으로 알 수 있습니다.
+
 가상 호스트 설정을 직접 적용하려면:
 
 ```java
@@ -247,6 +251,8 @@ ReverseProxyServer.setRewriteRules(null);                     // 규칙 해제
 
 ## 0.4.0에서 올릴 때
 
+- **`startSslPassServer()`가 포트를 열지 못하면 `ListenException`을 던집니다.** 전에는 로그만 남기고 정상으로
+  돌아왔습니다. 바인딩 주소가 여러 개일 때 하나만 실패해도 나머지까지 열지 않습니다.
 - **vhost location을 고를 때 쿼리를 보지 않습니다.** `/login`이 `/login?next=1`에도 맞습니다. 전에는 맞지 않아
   `/**` 같은 다른 location으로 갔으므로, 요청이 가는 백엔드가 달라질 수 있습니다.
 - 백엔드가 이 프록시 자신인 vhost는 끝없이 반복 접속하는 대신 502로 답합니다.

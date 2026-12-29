@@ -10,15 +10,16 @@ import tricatch.oe.proxy.pass.PassRequestExecutor;
 
 import javax.net.ssl.SSLServerSocket;
 import javax.net.ssl.SSLServerSocketFactory;
+import java.io.IOException;
 import java.net.Socket;
 
 public class SSLPassServer implements Runnable {
 
     private static final Logger logger = LoggerFactory.getLogger(SSLPassServer.class);
 
-    private RunState runState = RunState.INIT;
-    private boolean running = true;
-    private SSLServerSocket sslSvrSocket = null;
+    private volatile RunState runState = RunState.INIT;
+    private volatile boolean running = true;
+    private volatile SSLServerSocket sslSvrSocket = null;
     /** The local address to listen on; null means every interface. */
     private final java.net.InetAddress bindAddress;
 
@@ -42,6 +43,15 @@ public class SSLPassServer implements Runnable {
         return this.runState;
     }
 
+    /** Opens the port, on the caller's thread so that a failure reaches it; {@link #run} then accepts. */
+    public void open() throws IOException {
+        SSLServerSocketFactory ssf = ReverseProxyServer.getSslContext().getServerSocketFactory();
+        // Backlog 0 keeps the platform default; a null bind address means every interface.
+        sslSvrSocket = (SSLServerSocket) ssf.createServerSocket(ReverseProxyServer.getConfig().getHttps().getPort(), 0, bindAddress);
+        sslSvrSocket.setEnabledProtocols(new String[] { "TLSv1.2", "TLSv1.3" });
+        this.runState = RunState.RUNNING;
+    }
+
     public void run() {
 
         Config config = ReverseProxyServer.getConfig();
@@ -54,18 +64,10 @@ public class SSLPassServer implements Runnable {
             Https https = config.getHttps();
 
             logger.info("{} running...", clazzName);
-            logger.info("{} port: {}", clazzName, https.getPort());
+            logger.info("{} port: {}", clazzName, sslSvrSocket.getLocalPort());
             logger.info("{} bind: {}", clazzName, bindAddress == null ? "*" : bindAddress.getHostAddress());
             logger.info("{} client.connect.timeout: {}", clazzName, https.getConnectTimeout() );
             logger.info("{} client.read.timeout: {}", clazzName, https.getReadTimeout() );
-
-            SSLServerSocketFactory ssf = ReverseProxyServer.getSslContext().getServerSocketFactory();
-            // Backlog 0 keeps the platform default; a null bind address means every interface.
-            sslSvrSocket = (SSLServerSocket) ssf.createServerSocket(https.getPort(), 0, bindAddress);
-            sslSvrSocket.setEnabledProtocols(new String[] { "TLSv1.2", "TLSv1.3" });
-
-            this.running = true;
-            this.runState = RunState.RUNNING;
 
             while (running) {
 
