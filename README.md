@@ -156,6 +156,7 @@ ReverseProxyServer.setRewriteRules(null);                     // 규칙 해제
   response:
     mock: true                     # 선택. 업스트림에 보내지 않고 프록시가 바로 응답
     status: 200                    # 선택. 200~599
+    delay: 3000                    # 선택. 응답을 보내기 전에 기다릴 시간(밀리초), 1~120000
     header:
       - "--Content-Security-Policy"
     body:                          # 선택
@@ -168,7 +169,10 @@ ReverseProxyServer.setRewriteRules(null);                     // 규칙 해제
 ```
 
 - 켜진 규칙 중 요청에 맞는 것이 **모두** 문서 순서대로 적용됩니다. 헤더 변경과 `replace`는 차례로 쌓이고,
-  상태 코드와 본문 전체(`text`/`file`)는 마지막으로 정한 규칙이 이깁니다.
+  상태 코드, 지연, 본문 전체(`text`/`file`)는 마지막으로 정한 규칙이 이깁니다.
+- `delay`는 업스트림의 응답이 오기 시작한 뒤(`mock`이면 요청을 다 받은 뒤) 그 시간만큼 기다렸다가 응답을 보냅니다.
+  실제 응답 시간에 더해지며, 프록시의 읽기 타임아웃(504)에는 들어가지 않습니다. 502·504처럼 프록시가 만든
+  오류 페이지와 WebSocket에는 적용되지 않습니다. `RES_REWRITE` 이벤트는 기다린 뒤에 만들어집니다.
 - `replace`는 본문 전체를 정한 규칙이 있으면 그 본문에, 없으면 원래 본문에 적용됩니다. 원래 본문을 고칠
   때는 본문을 끝까지(16MB까지, `MAX_BODY`) 모은 뒤 chunked 틀과 gzip·deflate 압축을 풀고,
   `Content-Type`의 charset(없으면 UTF-8)으로 읽어 바꾼 다음, 압축 없이 `Content-Length`를 붙여 보냅니다.

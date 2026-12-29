@@ -45,6 +45,7 @@ import java.util.regex.Pattern;
  *   response:
  *     mock: true                     # optional: answer here, without sending the request upstream
  *     status: 200                    # optional: the status to send instead
+ *     delay: 3000                    # optional: milliseconds to wait before the response is sent
  *     header:
  *       - "--Content-Security-Policy"
  *     body:                          # optional
@@ -111,6 +112,8 @@ public final class RewriteRules {
     public static final String P_HEADER_PROTECTED = "header.protected";
     /** {@code status} is not a number from 200 to 599. */
     public static final String P_STATUS_INVALID = "status.invalid";
+    /** {@code delay} is not a number of milliseconds from 1 to {@link #MAX_DELAY_MS}. */
+    public static final String P_DELAY_INVALID = "delay.invalid";
     /** {@code body} has none of {@code text}, {@code file} and {@code replace}, or both text and file. */
     public static final String P_BODY_SOURCE = "body.source";
     /** {@code body.file} is not an absolute path. */
@@ -124,6 +127,9 @@ public final class RewriteRules {
 
     /** The largest body read from a {@code body.file}, or read from a message to edit it. */
     public static final long MAX_BODY = 16L * 1024 * 1024;
+
+    /** The longest {@code response.delay}, in milliseconds. */
+    public static final int MAX_DELAY_MS = 120_000;
 
     // Notes of a RES_REWRITE event (HttpEvent.getNote()): why a rule's body was not sent. Stable codes.
     /** {@code body.file} is set but file access is off ({@code ReverseProxyServer.setRewriteFileAccess}). */
@@ -152,7 +158,7 @@ public final class RewriteRules {
     private static final Set<String> RULE_KEYS = Set.of("name", "enabled", "match", "request", "response");
     private static final Set<String> MATCH_KEYS = Set.of("host", "path", "method");
     private static final Set<String> REQUEST_KEYS = Set.of("header", "body");
-    private static final Set<String> RESPONSE_KEYS = Set.of("mock", "status", "header", "body");
+    private static final Set<String> RESPONSE_KEYS = Set.of("mock", "status", "delay", "header", "body");
     private static final Set<String> BODY_KEYS = Set.of("text", "file", "replace");
     private static final Set<String> REPLACE_KEYS = Set.of("find", "with", "regex");
 
@@ -300,6 +306,7 @@ public final class RewriteRules {
             }
 
             Integer status = null;
+            Integer delay = null;
             List<HeaderOp> resHeaders = List.of();
             RewriteRule.Body body = null;
             boolean mock = false;
@@ -312,7 +319,8 @@ public final class RewriteRules {
                         if (mk instanceof ScalarNode s && Tag.BOOL.equals(s.getTag())) mock = bool(s);
                         else problem(mk, P_MOCK_BOOL, null);
                     }
-                    status = status(rk.get("status"));
+                    status = number(rk.get("status"), 200, 599, P_STATUS_INVALID);
+                    delay = number(rk.get("delay"), 1, MAX_DELAY_MS, P_DELAY_INVALID);
                     resHeaders = headers(rk.get("header"));
                     body = body(rk.get("body"));
                 } else {
@@ -321,11 +329,11 @@ public final class RewriteRules {
             }
 
             if (problems.size() > before) return null;
-            if (!mock && reqHeaders.isEmpty() && reqBody == null && resHeaders.isEmpty() && status == null && body == null) {
+            if (!mock && reqHeaders.isEmpty() && reqBody == null && resHeaders.isEmpty() && status == null && delay == null && body == null) {
                 problem(m, P_RULE_NO_ACTION, null);
                 return null;
             }
-            return new RewriteRule(label, line(m), enabled, host, paths, methods, reqHeaders, reqBody, status, resHeaders, body, mock);
+            return new RewriteRule(label, line(m), enabled, host, paths, methods, reqHeaders, reqBody, status, delay, resHeaders, body, mock);
         }
 
         /** A YAML 1.1 boolean: true, yes and on (any case) are true. */
@@ -396,17 +404,18 @@ public final class RewriteRules {
             return out;
         }
 
-        private Integer status(Node node) {
+        /** The whole number {@code node} holds; null without a node, or with {@code code} reported when it is not one from min to max. */
+        private Integer number(Node node, int min, int max, String code) {
             if (node == null) return null;
             if (node instanceof ScalarNode s && Tag.INT.equals(s.getTag())) {
                 try {
                     int v = Integer.parseInt(s.getValue());
-                    if (v >= 200 && v <= 599) return v;
+                    if (v >= min && v <= max) return v;
                 } catch (NumberFormatException ignored) {
                     // reported below
                 }
             }
-            problem(node, P_STATUS_INVALID, null);
+            problem(node, code, null);
             return null;
         }
 

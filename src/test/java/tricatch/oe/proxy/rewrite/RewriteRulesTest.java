@@ -38,6 +38,7 @@ class RewriteRulesTest {
                       - "--Cookie"
                   response:
                     status: 201
+                    delay: 1500
                     header: [ "--Content-Security-Policy" ]
                     body:
                       text: |
@@ -51,6 +52,7 @@ class RewriteRulesTest {
         assertThat(r.methods()).containsExactly("GET", "POST");
         assertThat(r.requestHeaders()).containsExactly(new HeaderOp("X-Debug", "1"), new HeaderOp("Cookie", null));
         assertThat(r.status()).isEqualTo(201);
+        assertThat(r.delayMs()).isEqualTo(1500);
         assertThat(r.responseHeaders()).containsExactly(new HeaderOp("Content-Security-Policy", null));
         assertThat(r.responseBody()).isEqualTo(new RewriteRule.Body("{\"users\": []}\n", null, null));
     }
@@ -67,6 +69,30 @@ class RewriteRulesTest {
         assertThat(p).containsExactly(
                 new RewriteProblem(4, RewriteRules.P_KEY_UNKNOWN, "colour"),
                 new RewriteProblem(3, RewriteRules.P_STATUS_INVALID, null));
+    }
+
+    @Test
+    void aDelay_isANumberOfMilliseconds_andAnActionOfItsOwn() {
+        for (String ok : List.of("1", "3000", "120000")) {
+            assertThat(codes("- { match: { host: a.com }, response: { delay: " + ok + " } }")).as(ok).isEmpty();
+        }
+        for (String bad : List.of("0", "-5", "120001", "'3000'", "1.5", "3s", "true", "99999999999")) {
+            assertThat(codes("- { match: { host: a.com }, response: { delay: " + bad + " } }")).as(bad)
+                    .containsExactly(RewriteRules.P_DELAY_INVALID);
+        }
+    }
+
+    @Test
+    void theLastDelay_wins() {
+        RewriteRules rules = RewriteRules.parse("""
+                - { match: { host: a.com }, response: { delay: 500 } }
+                - { match: { host: a.com }, response: { status: 503 } }
+                - { match: { host: a.com, path: /slow }, response: { delay: 100 } }
+                """);
+        assertThat(rules.plan("a.com", "GET", "/").delayMs()).isEqualTo(500);
+        assertThat(rules.plan("a.com", "GET", "/").changesResponse()).isTrue();
+        assertThat(rules.plan("a.com", "GET", "/slow").delayMs()).isEqualTo(100);
+        assertThat(RewriteRules.parse("- { match: { host: a.com }, response: { status: 200 } }").plan("a.com", "GET", "/").delayMs()).isZero();
     }
 
     @Test

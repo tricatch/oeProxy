@@ -7,8 +7,8 @@ import java.util.List;
 
 /**
  * What the enabled rules that match one request change, combined in document order: every
- * matching rule's header changes and find-and-replaces apply one after another, and for the status
- * and a whole body (text or file) the last rule that sets one wins. The find-and-replaces of a
+ * matching rule's header changes and find-and-replaces apply one after another, and for the status,
+ * the delay and a whole body (text or file) the last rule that sets one wins. The find-and-replaces of a
  * message apply to its whole body when one is set, else to the original body.
  */
 public final class RewritePlan {
@@ -21,6 +21,7 @@ public final class RewritePlan {
     private RewriteRule.Body requestWhole;
     private RewriteRule.Body responseWhole;
     private Integer status;
+    private Integer delayMs;
     private boolean mock;
 
     RewritePlan() {}
@@ -31,6 +32,7 @@ public final class RewritePlan {
         requestHeaders.addAll(rule.requestHeaders());
         responseHeaders.addAll(rule.responseHeaders());
         if (rule.status() != null) status = rule.status();
+        if (rule.delayMs() != null) delayMs = rule.delayMs();
         if (rule.requestBody() != null) {
             if (rule.requestBody().replacesWhole()) requestWhole = rule.requestBody();
             requestReplace.addAll(rule.requestBody().replace());
@@ -65,7 +67,7 @@ public final class RewritePlan {
     }
 
     public boolean changesResponse() {
-        return status != null || !responseHeaders.isEmpty() || changesResponseBody();
+        return status != null || delayMs != null || !responseHeaders.isEmpty() || changesResponseBody();
     }
 
     public boolean changesResponseBody() {
@@ -88,6 +90,11 @@ public final class RewritePlan {
     /** The status to send instead, or null. */
     public Integer status() {
         return status;
+    }
+
+    /** How long to wait before the response (the upstream's or a mock's) is sent, in milliseconds; 0 for not at all. */
+    public int delayMs() {
+        return delayMs == null ? 0 : delayMs;
     }
 
     /** The whole request body to send instead (text or file), or null. */

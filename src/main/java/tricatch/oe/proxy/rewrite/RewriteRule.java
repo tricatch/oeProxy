@@ -18,13 +18,14 @@ import java.util.regex.Pattern;
  * @param requestHeaders  header changes of the request, in order
  * @param requestBody     what the rule does to the request body, or null
  * @param status          the response status to send instead, or null
+ * @param delayMs         how long to wait before the response is sent, in milliseconds, or null
  * @param responseHeaders header changes of the response, in order
  * @param responseBody    what the rule does to the response body, or null
  * @param mock            whether the proxy answers itself, without sending the request upstream
  */
 public record RewriteRule(String label, int line, boolean enabled, String host, List<String> paths, Set<String> methods,
                           List<HeaderOp> requestHeaders, Body requestBody,
-                          Integer status, List<HeaderOp> responseHeaders, Body responseBody, boolean mock) {
+                          Integer status, Integer delayMs, List<HeaderOp> responseHeaders, Body responseBody, boolean mock) {
 
     private static final AntPathMatcher PATH_MATCHER = new AntPathMatcher.Builder().build();
 

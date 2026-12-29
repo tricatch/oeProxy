@@ -543,6 +543,42 @@ class RewriteRelayTest {
     }
 
     @Test
+    void aDelay_holdsTheResponseBack_andKeepsTheConnectionInStep() throws Exception {
+        routeAll(proxy.http((in, out, socket) -> {
+            for (String head; !(head = head(in)).isEmpty(); ) {
+                reply(out, "upstream " + head.substring(4, head.indexOf(' ', 4)));
+            }
+        }));
+        rules("""
+                - name: slow
+                  match: { host: HOST, path: /slow }
+                  response: { delay: 400 }
+                - match: { host: HOST, path: /mock }
+                  response: { mock: true, delay: 400, body: { text: late } }
+                """);
+        List<HttpEvent> events = new CopyOnWriteArrayList<>();
+        HttpEventConsumer monitor = monitor(events);
+        HttpEventManager.getInstance().addEventConsumer(monitor);
+        try (Client client = proxy.client(HOST)) {
+            client.get(HOST, "/warm-up");
+            for (String path : List.of("/slow", "/mock", "/slow")) {
+                long start = System.nanoTime();
+                Response r = client.get(HOST, path);
+                long ms = (System.nanoTime() - start) / 1_000_000;
+                assertThat(r.status()).isEqualTo("HTTP/1.1 200 OK");
+                assertThat(r.body()).endsWith(path.equals("/mock") ? "late" : "upstream /slow");
+                assertThat(ms).as(path).isGreaterThanOrEqualTo(390);
+            }
+            assertThat(client.get(HOST, "/after").body()).endsWith("upstream /after");
+            awaitCount(events, HttpEventType.RES_REWRITE, 3);
+        } finally {
+            HttpEventManager.getInstance().removeEventConsumer(monitor);
+        }
+        assertThat(events.stream().filter(e -> e.getType() == HttpEventType.RES_REWRITE).map(HttpEvent::getRules))
+                .contains(List.of("slow"));
+    }
+
+    @Test
     void aMock_needsNoReachableUpstream_andHonoursConnectionClose() throws Exception {
         route("""
                 virtual:

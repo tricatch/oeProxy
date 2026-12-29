@@ -24,6 +24,7 @@ import java.io.ByteArrayInputStream;
 import java.io.ByteArrayOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
+import java.io.InterruptedIOException;
 import java.io.OutputStream;
 import java.nio.CharBuffer;
 import java.nio.charset.CharacterCodingException;
@@ -131,6 +132,7 @@ final class Rewriting {
     static HttpStream.Connection respond(RewritePlan plan, HeaderLines headers, HttpResponse response, boolean head,
                                          HttpStreamReader in, HttpStreamWriter out,
                                          String owner, String rid, boolean monitored) throws IOException {
+        pause(plan);
         int status = response.getStatusCode();
         if (plan.status() != null && plan.status() != status) {
             status = plan.status();
@@ -181,6 +183,7 @@ final class Rewriting {
         HttpStream.Connection connection = RelayBody.relayRequestBody(owner, rid, HttpStream.Flow.REQ, request, in,
                 new HttpStreamWriter(OutputStream.nullOutputStream()), monitored);
 
+        pause(plan);
         int status = plan.status() == null ? 200 : plan.status();
         HeaderLines headers = new HeaderLines(8);
         headers.add(new ByteBuffer(("HTTP/1.1 " + status + " " + REASONS.getOrDefault(status, "Status")).getBytes(StandardCharsets.US_ASCII)));
@@ -521,6 +524,20 @@ final class Rewriting {
     }
 
     // ---- helpers -----------------------------------------------------------------------------
+
+    /**
+     * Waits as long as the rules delay the response. Only this exchange's (virtual) thread waits;
+     * the upstream's response, already begun, stays in its socket meanwhile.
+     */
+    private static void pause(RewritePlan plan) throws IOException {
+        if (plan.delayMs() == 0) return;
+        try {
+            Thread.sleep(plan.delayMs());
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            throw new InterruptedIOException("interrupted while delaying a response");
+        }
+    }
 
     private static void rewriteEvent(String owner, String rid, HttpEventType type, HeaderLines headers, RewritePlan plan, String note) {
         HttpEvent event = new HttpEvent(owner, rid, type);

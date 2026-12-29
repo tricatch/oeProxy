@@ -9,6 +9,7 @@ import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import tricatch.oe.proxy.ReverseProxyServer;
+import tricatch.oe.proxy.rewrite.RewriteRules;
 import tricatch.oe.proxy.spi.DefaultRoute;
 
 import javax.net.ssl.SSLSocket;
@@ -452,6 +453,24 @@ class RelayBoundaryTest {
             long from = System.nanoTime();
             assertThat(client.get(HOST, "/next").body()).isEqualTo("next");
             assertThat((System.nanoTime() - from) / 1_000_000).isLessThan(1000);
+        }
+    }
+
+    @Test
+    void aRewriteDelayLongerThanTheReadTimeout_isNotATimeout() throws Exception {
+        vhost("http", proxy.http(always("upstream")), "/**");
+        ReverseProxyServer.setRewriteRules(RewriteRules.parse("""
+                - match: { host: %s, path: /slow }
+                  response: { delay: %d }
+                """.formatted(HOST, READ_TIMEOUT + 500)));
+        try (Client client = proxy.client(HOST)) {
+            Response slow = client.get(HOST, "/slow");
+            assertThat(slow.status()).isEqualTo("HTTP/1.1 200 OK");
+            assertThat(slow.body()).isEqualTo("upstream");
+            // The connection goes on as before.
+            assertThat(client.get(HOST, "/next").body()).isEqualTo("upstream");
+        } finally {
+            ReverseProxyServer.setRewriteRules(null);
         }
     }
 }
