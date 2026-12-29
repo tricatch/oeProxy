@@ -53,4 +53,19 @@ class VThreadExecutorTest {
             @Override public String getName() { return name; }
         };
     }
+
+    @Test
+    void aThreadThatEndsAtOnce_isNotLeftBehind() throws Exception {
+        String prefix = "vt-short-" + UUID.randomUUID() + "-";
+        List<Thread> threads = new ArrayList<>();
+        for (int i = 0; i < 20_000; i++) {
+            threads.add(VThreadExecutor.run(new Stopable() {
+                @Override public void run() { VThreadExecutor.removeVirtualThread(Thread.currentThread()); }
+                @Override public void stop() { }
+                @Override public String getName() { return "short"; }
+            }, prefix + i));
+        }
+        for (Thread t : threads) t.join();
+        assertThat(threads).noneMatch(t -> VThreadExecutor.isRegistered(t.getName()));
+    }
 }

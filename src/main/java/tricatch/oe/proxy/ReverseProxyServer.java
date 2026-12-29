@@ -594,7 +594,10 @@ public class ReverseProxyServer {
                         }
                     }
                 }
-            } catch (Exception ignored) {}
+            } catch (Exception e) {
+                // The others are still served; what came before the error in this one is too.
+                logger.warn("vhost document left out of the routes: {}", e.getMessage());
+            }
         }
 
         if (allVirtual.isEmpty()) return "";

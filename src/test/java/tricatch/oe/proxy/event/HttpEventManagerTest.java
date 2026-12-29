@@ -219,4 +219,63 @@ class HttpEventManagerTest {
             Thread.sleep(20);
         }
     }
+
+    @Test
+    void shutdown_doesNotWaitForIdleWorkers() {
+        HttpEventManager manager = HttpEventManager.getInstance();
+        manager.addEventConsumer(channel("shutdown-client", "c"));
+        long from = System.nanoTime();
+        manager.shutdown();
+        assertThat((System.nanoTime() - from) / 1_000_000).isLessThan(2000);
+        assertThat(manager.hasSubscriber("shutdown-client")).isFalse();
+    }
+
+    @Test
+    void registrationRacingTheRemovalOfTheLastChannel_isKept() throws Exception {
+        HttpEventManager manager = HttpEventManager.getInstance();
+        ExecutorService pool = Executors.newFixedThreadPool(2);
+        try {
+            for (int i = 0; i < 20_000; i++) {
+                String clientId = "remove-race-" + i;
+                HttpEventConsumer old = channel(clientId, "old"), added = channel(clientId, "new");
+                manager.addEventConsumer(old);
+                java.util.concurrent.CyclicBarrier go = new java.util.concurrent.CyclicBarrier(2);
+                Future<?> remove = pool.submit(() -> { go.await(); manager.removeEventConsumer(old); return null; });
+                Future<?> add = pool.submit(() -> { go.await(); manager.addEventConsumer(added); return null; });
+                remove.get(5, TimeUnit.SECONDS);
+                add.get(5, TimeUnit.SECONDS);
+                assertThat(manager.hasSubscriber(clientId)).as("round %d", i).isTrue();
+                manager.removeEventConsumer(added);
+            }
+        } finally {
+            pool.shutdownNow();
+        }
+    }
+
+    @Test
+    void bodiesWaiting_areLimitedByTheirSize() throws Exception {
+        EventQueue queue = new EventQueue(10, 100);
+        assertThat(queue.offer(event(60))).isTrue();
+        assertThat(queue.offer(event(60))).isFalse();
+        assertThat(queue.offer(event(-1))).as("no body").isTrue();
+        assertThat(queue.offer(event(40))).isTrue();
+        for (int i = 0; i < 3; i++) queue.take();
+        assertThat(queue.offer(event(100))).as("room again").isTrue();
+        queue.clear();
+        assertThat(queue.offer(event(100))).isTrue();
+    }
+
+    private static HttpEvent event(int bodyLength) {
+        HttpEvent event = new HttpEvent("c", "r", HttpEventType.RES_BODY);
+        if (bodyLength >= 0) event.setBody(new byte[bodyLength]);
+        return event;
+    }
+
+    private static HttpEventConsumer channel(String clientId, String channelId) {
+        return new HttpEventConsumer() {
+            public String getClientId() { return clientId; }
+            public String getChannelId() { return channelId; }
+            public void process(HttpEvent event) { }
+        };
+    }
 }

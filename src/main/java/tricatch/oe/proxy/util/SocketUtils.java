@@ -4,6 +4,7 @@ import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 import javax.net.ssl.*;
+import java.io.File;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
@@ -166,17 +167,7 @@ public class SocketUtils {
                 logger.debug("Upstream certificate validation skipped for internal-network backend {}:{} ({})", host, port, domain);
             }
 
-            TrustManager[] trustManagers = skipVerification
-                    ? new TrustManager[]{ trustAllManager() }
-                    : new TrustManager[]{ pinningTrustManager(domain) };
-
-            SSLContext sc;
-            try {
-                sc = SSLContext.getInstance("TLS");
-                sc.init(null, trustManagers, new SecureRandom());
-            } catch (Exception e) {
-                throw new IOException(e);
-            }
+            SSLContext sc = skipVerification ? trustingContext() : verifyingContext();
 
             // autoClose=true: callers only hold the SSLSocket, so closing it must close tcpSocket too.
             // Without it close() leaves the TCP connection open and keeps draining it until the peer
@@ -193,31 +184,112 @@ public class SocketUtils {
         }
     }
 
-    private static X509TrustManager pinningTrustManager(String domain) {
-        return new X509TrustManager() {
-            private final X509TrustManager defaultTrustManager = loadDefaultTrustManager();
+    // One context each, kept: a new one per connection reads the trust store again and has no TLS session
+    // to resume. They are never shared, or a session made without verification would be resumed where
+    // the certificate has to be verified. Sessions are kept per server name and port, so a resumed
+    // one was verified for that same name.
+    private static volatile SSLContext trusting;
+    private static volatile Verifying verifying;
 
-            @Override
-            public void checkClientTrusted(X509Certificate[] chain, String authType) throws CertificateException {
-            }
+    private record Verifying(TrustStoreState store, SSLContext context) {}
 
-            @Override
-            public void checkServerTrusted(X509Certificate[] chain, String authType) throws CertificateException {
-                // Chain-validated against the JVM's default trust store, but that alone
-                // doesn't confirm the certificate is actually for `domain` - a CA will
-                // happily issue a valid chain for any domain its owner controls. Without
-                // this check, an attacker who can redirect the TCP connection (DNS/ARP
-                // spoofing, a compromised router) could present any CA-trusted cert for a
-                // domain *they* own and MITM the upstream connection.
-                defaultTrustManager.checkServerTrusted(chain, authType);
-                verifyHostname(chain[0], domain);
-            }
+    /** What the default trust store depends on; null for a store that is not a file, which is read every time. */
+    private record TrustStoreState(String path, String type, String provider, String password, long modified, long size) {
 
-            @Override
-            public X509Certificate[] getAcceptedIssuers() {
-                return new X509Certificate[0];
+        static TrustStoreState now() {
+            String path = System.getProperty("javax.net.ssl.trustStore");
+            File file;
+            if (path != null) {
+                file = new File(path);
+            } else {
+                File dir = new File(System.getProperty("java.home"), "lib/security");
+                file = new File(dir, "jssecacerts");
+                if (!file.exists()) file = new File(dir, "cacerts");
             }
-        };
+            if (!file.isFile()) return null;
+            return new TrustStoreState(file.getPath(), System.getProperty("javax.net.ssl.trustStoreType"),
+                    System.getProperty("javax.net.ssl.trustStoreProvider"), System.getProperty("javax.net.ssl.trustStorePassword"),
+                    file.lastModified(), file.length());
+        }
+    }
+
+    private static SSLContext trustingContext() throws IOException {
+        SSLContext context = trusting;
+        if (context == null) trusting = context = context(trustAllManager());
+        return context;
+    }
+
+    private static SSLContext verifyingContext() throws IOException {
+        TrustStoreState now = TrustStoreState.now(); // before the store is read
+        Verifying v = verifying;
+        if (v == null || now == null || !now.equals(v.store())) {
+            verifying = v = new Verifying(now, context(new VerifyingTrustManager(loadDefaultTrustManager())));
+        }
+        return v.context();
+    }
+
+    private static SSLContext context(TrustManager trustManager) throws IOException {
+        try {
+            SSLContext context = SSLContext.getInstance("TLS");
+            context.init(null, new TrustManager[]{ trustManager }, new SecureRandom());
+            return context;
+        } catch (java.security.GeneralSecurityException e) {
+            throw new IOException(e);
+        }
+    }
+
+    /**
+     * Chain-validated against the JVM's default trust store, but that alone doesn't confirm the
+     * certificate is actually for the server name the socket was made with - a CA will happily issue a
+     * valid chain for any domain its owner controls. Without this check, an attacker who can redirect
+     * the TCP connection (DNS/ARP spoofing, a compromised router) could present any CA-trusted cert for
+     * a domain *they* own and MITM the upstream connection.
+     */
+    private static final class VerifyingTrustManager extends X509ExtendedTrustManager {
+        private final X509TrustManager defaultTrustManager;
+
+        VerifyingTrustManager(X509TrustManager defaultTrustManager) {
+            this.defaultTrustManager = defaultTrustManager;
+        }
+
+        @Override
+        public void checkServerTrusted(X509Certificate[] chain, String authType, Socket socket) throws CertificateException {
+            if (defaultTrustManager instanceof X509ExtendedTrustManager extended) extended.checkServerTrusted(chain, authType, socket);
+            else defaultTrustManager.checkServerTrusted(chain, authType);
+            SSLSession session = socket instanceof SSLSocket ssl ? ssl.getHandshakeSession() : null;
+            if (session == null || session.getPeerHost() == null) throw new CertificateException("No server name to verify the certificate for");
+            verifyHostname(chain[0], session.getPeerHost());
+        }
+
+        @Override
+        public void checkServerTrusted(X509Certificate[] chain, String authType, SSLEngine engine) throws CertificateException {
+            throw new CertificateException("Only for sockets");
+        }
+
+        @Override
+        public void checkServerTrusted(X509Certificate[] chain, String authType) throws CertificateException {
+            throw new CertificateException("Only for sockets");
+        }
+
+        @Override
+        public void checkClientTrusted(X509Certificate[] chain, String authType, Socket socket) throws CertificateException {
+            throw new CertificateException("Not a server");
+        }
+
+        @Override
+        public void checkClientTrusted(X509Certificate[] chain, String authType, SSLEngine engine) throws CertificateException {
+            throw new CertificateException("Not a server");
+        }
+
+        @Override
+        public void checkClientTrusted(X509Certificate[] chain, String authType) throws CertificateException {
+            throw new CertificateException("Not a server");
+        }
+
+        @Override
+        public X509Certificate[] getAcceptedIssuers() {
+            return new X509Certificate[0];
+        }
     }
 
     private static X509TrustManager trustAllManager() {

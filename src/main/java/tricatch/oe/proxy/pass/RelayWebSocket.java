@@ -132,7 +132,7 @@ public class RelayWebSocket {
             for (int i = 0; i < 8; i++) {
                 length = (length << 8) | (extendedPayloadLengthBytes[i] & 0xFF);
             }
-            if (length > Integer.MAX_VALUE) {
+            if (length < 0 || length > Integer.MAX_VALUE) { // negative: the top bit, which has to be 0
                 throw new IOException("Payload too large");
             }
             payloadLength = (int) length;

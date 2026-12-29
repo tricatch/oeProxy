@@ -34,6 +34,9 @@ public class HttpEventManager {
     private static final int MIN_WORKER_COUNT = 4;
     private static final int MAX_WORKER_COUNT = 8;
 
+    /** Wakes a worker that waits for an event, to see that it is to end. */
+    private static final HttpEvent STOP = new HttpEvent(null, null, null);
+
     private static HttpEventManager instance;
 
     private final EventQueue eventQueue;
@@ -92,6 +95,7 @@ public class HttpEventManager {
         while (running) {
             try {
                 HttpEvent event = eventQueue.take();
+                if (event == STOP) continue;
                 dispatch(event);
             } catch (InterruptedException e) {
                 Thread.currentThread().interrupt();
@@ -132,7 +136,7 @@ public class HttpEventManager {
                 logger.warn("Consumer failed, removing: clientId={}, channelId={}, error={}",
                         clientId, channelId, e.getMessage(), e);
                 // computeIfPresent makes "remove this channel, then drop the client entry if that
-                // was the last one" atomic with respect to addEventConsumer()'s computeIfAbsent on
+                // was the last one" atomic with respect to addEventConsumer()'s compute on
                 // the same key: ConcurrentHashMap serializes compute-family calls per key, so a
                 // concurrent registration for this clientId can no longer land in a ChannelConsumers
                 // instance that this cleanup is about to (or just did) drop from the outer map.
@@ -221,12 +225,13 @@ public class HttpEventManager {
         String clientId = consumer.getClientId();
         String channelId = consumer.getChannelId();
 
-        // computeIfAbsent() makes the get-or-create atomic: two threads registering the first two
-        // channels for the same clientId at once would otherwise each create their own
-        // ChannelConsumers and the later put() would silently drop the other's registration.
-        ChannelConsumers channelConsumers = clientConsumers.computeIfAbsent(clientId, id -> new ChannelConsumers());
-
-        channelConsumers.put(channelId, consumer);
+        // The get-or-create and the put are one atomic step per key: the removal of the client's last
+        // channel (removeEventConsumer(), dispatch()) in between would drop the map this one went into.
+        clientConsumers.compute(clientId, (id, existing) -> {
+            ChannelConsumers cc = existing == null ? new ChannelConsumers() : existing;
+            cc.put(channelId, consumer);
+            return cc;
+        });
 
         if( logger.isDebugEnabled() ) {
             logger.debug("Added subscriber for clientId={} / channelId={}", clientId, channelId);
@@ -270,6 +275,9 @@ public class HttpEventManager {
         if (pool != null) {
             pool.shutdown();
             try {
+                // The workers wait on eventQueue, which pool.shutdown() knows nothing of. A full queue
+                // needs no waking: a worker that is through with its event ends.
+                for (int i = 0; i < workerCount; i++) eventQueue.offer(STOP);
                 if (!pool.awaitTermination(10, TimeUnit.SECONDS)) {
                     pool.shutdownNow();
                 }
@@ -279,6 +287,7 @@ public class HttpEventManager {
             }
         }
 
+        eventQueue.clear();
         clientConsumers.clear();
     }
 }

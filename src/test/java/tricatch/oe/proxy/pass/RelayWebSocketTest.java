@@ -1,5 +1,6 @@
 package tricatch.oe.proxy.pass;
 
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import org.junit.jupiter.api.Test;
 import tricatch.oe.proxy.http.io.HttpStreamReader;
 
@@ -68,5 +69,15 @@ class RelayWebSocketTest {
         var truncated = java.util.Arrays.copyOf(data, 5); // stops inside the masking key
 
         assertThat(RelayWebSocket.readFrame(new HttpStreamReader(trickle(truncated, 1), 16))).isNull();
+    }
+
+    @Test
+    void readFrame_aLengthWithItsTopBitSet_isRefused() {
+        byte[] data = {(byte) 0x82, 127, (byte) 0x80, 0, 0, 0, 0, 0, 0, 1, 0};
+        assertThatThrownBy(() -> RelayWebSocket.readFrame(new HttpStreamReader(new ByteArrayInputStream(data), 16)))
+                .isInstanceOf(IOException.class);
+        byte[] low = {(byte) 0x82, 127, (byte) 0xff, 0, 0, 0, (byte) 0xff, 0, 0, 0};
+        assertThatThrownBy(() -> RelayWebSocket.readFrame(new HttpStreamReader(new ByteArrayInputStream(low), 16)))
+                .isInstanceOf(IOException.class);
     }
 }

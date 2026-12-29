@@ -302,4 +302,13 @@ class HeaderLinesTest {
         assertThat(copy.toString()).isEqualTo("GET /a HTTP/1.1\r\nHost: a\r\nX-One: 1\r\n");
         assertThat(copy.get(1)).isNotSameAs(original.get(1));
     }
+
+    @Test
+    void aStatusLineWithoutAReason_isAccepted() {
+        for (String line : new String[]{"HTTP/1.1 200", "HTTP/1.1 200 "}) {
+            HttpResponse response = responseLines(line, "Content-Length: 42").parseHttpResponse(false);
+            assertThat(response.getStatusCode()).isEqualTo(200);
+            assertThat(response.getStatusMessage()).isEmpty();
+        }
+    }
 }

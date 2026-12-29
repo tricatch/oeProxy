@@ -22,20 +22,23 @@ public class VThreadExecutor {
 
         long threadNumber = threadCounter.incrementAndGet();
 
-        Thread thread = Thread.ofVirtual().name("vt-pass-" + threadNumber +"x0").start(stopable);
-
-        runningExecutors.put(thread.getName(), stopable);
-
-        return thread;
+        return run(stopable, "vt-pass-" + threadNumber + "x0");
     }
 
     public static Thread run(Stopable stopable, String name) {
 
-        Thread thread = Thread.ofVirtual().name(name).start(stopable);
+        Thread thread = Thread.ofVirtual().name(name).unstarted(stopable);
 
-        runningExecutors.put(thread.getName(), stopable);
+        // Before it starts: a short one could end, and be removed, before it was put.
+        runningExecutors.put(name, stopable);
+        thread.start();
 
         return thread;
+    }
+
+    /** For tests: whether a thread of this name is registered. */
+    static boolean isRegistered(String name) {
+        return runningExecutors.containsKey(name);
     }
 
     public static void removeVirtualThread(Thread thread){
@@ -65,6 +68,8 @@ public class VThreadExecutor {
 
     }
 
+    /** @deprecated not used by the library; {@code Thread.ofVirtual().start(...)} does the same. */
+    @Deprecated
     public static Executor getExecutor() {
         return runnable -> Thread.ofVirtual().start(runnable);
     }

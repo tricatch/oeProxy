@@ -780,14 +780,14 @@ public class HeaderLines extends ArrayList<ByteBuffer> {
             }
         }
         
-        if (secondSpaceIndex == -1) {
-            throw new IllegalArgumentException("Invalid response line: no space found after status code");
-        }
+        // "HTTP/1.1 200": some servers leave out the reason with its space.
+        if (secondSpaceIndex == -1) secondSpaceIndex = responseLength;
         
         // Extract version, status code, and status message
         String version = new String(responseBytes, 0, firstSpaceIndex);
         String statusCodeStr = new String(responseBytes, firstSpaceIndex + 1, secondSpaceIndex - firstSpaceIndex - 1);
-        String statusMessage = new String(responseBytes, secondSpaceIndex + 1, responseLength - secondSpaceIndex - 1);
+        String statusMessage = secondSpaceIndex == responseLength ? ""
+                : new String(responseBytes, secondSpaceIndex + 1, responseLength - secondSpaceIndex - 1);
         
         // Parse status code
         int statusCode;

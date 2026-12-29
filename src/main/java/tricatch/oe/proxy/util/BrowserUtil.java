@@ -5,7 +5,10 @@ import java.io.IOException;
 /**
  * Browser execution utility for cross-platform support
  * Supports Windows, macOS, and Linux operating systems
+ *
+ * @deprecated not used by the library; {@code java.awt.Desktop.browse} does the same.
  */
+@Deprecated
 public class BrowserUtil {
 
     /**

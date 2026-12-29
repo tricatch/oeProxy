@@ -267,6 +267,12 @@ ReverseProxyServer.setRewriteRules(null);                     // 규칙 해제
 - 도중에 끊긴 응답 헤더를 빈 200으로 전달하지 않고 502로 답합니다.
 - vhost 백엔드가 `localhost`이고 서버가 `::1`에서만 열려 있어도 접속합니다. `-Djava.net.preferIPv4Stack=true`이면
   (독립 실행의 시작 스크립트 포함) IPv6 주소는 쓰지 않습니다.
+- HTTPS 백엔드에 다시 접속할 때 TLS 세션을 재사용합니다. 신뢰 저장소는 파일이 바뀌었을 때만 다시 읽습니다.
+- 사유 문구가 없는 상태 줄(`HTTP/1.1 200`)을 받습니다. 전에는 502였습니다.
+- 모니터 이벤트가 처리되지 못하고 쌓이면 본문은 합쳐서 64MB까지만 기다립니다. 넘는 본문 이벤트는 버립니다.
+- `HttpEventManager.shutdown()`이 쉬는 작업 스레드를 10초 동안 기다리지 않습니다.
+- `mergeVhostYaml`이 읽지 못한 vhost 문서를 경고 로그로 남깁니다.
+- 라이브러리가 쓰지 않는 `BrowserUtil`, `ProxyClientToUserMap`, `VThreadExecutor.getExecutor()`는 `@Deprecated`입니다.
 - 요청 본문을 고치는 Rewrite 규칙이 있을 때, 읽기 타임아웃보다 오래 걸리는 업로드가 504가 되지 않습니다.
 
 ## 0.3.1에서 올릴 때
