@@ -51,9 +51,11 @@ public class HttpStreamReader implements Closeable {
     /**
      * Blocks until a byte is buffered or the stream ends, consuming nothing, so a caller can
      * safely repeat it after a SocketTimeoutException.
+     *
+     * @return false when the stream ended
      */
-    public void awaitData() throws IOException {
-        if (pos >= count) fill();
+    public boolean awaitData() throws IOException {
+        return pos < count || fill() != -1;
     }
 
     public int read() throws IOException {

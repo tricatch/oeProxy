@@ -340,8 +340,9 @@ public class ReverseProxyServer {
 
             logger.info("Restart {}", SSLPassServer.class.getSimpleName());
 
-            VThreadExecutor.stopAll();
+            // The listeners first, or a connection accepted in between would live on with the old CA.
             for (SSLPassServer s : sslPassServers) s.stop();
+            VThreadExecutor.stopAll();
 
             for(int i=0;i<10;i++){
                 Thread.sleep(1000);
@@ -354,6 +355,7 @@ public class ReverseProxyServer {
                 }
             }
             sslPassServers = java.util.List.of();
+            VThreadExecutor.stopAll(); // one accepted just before its listener closed
 
         } else {
 

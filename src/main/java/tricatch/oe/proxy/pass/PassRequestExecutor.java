@@ -46,6 +46,7 @@ import java.util.List;
 import java.util.Objects;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicLong;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.concurrent.locks.LockSupport;
 
 public class PassRequestExecutor implements Stopable {
@@ -99,6 +100,26 @@ public class PassRequestExecutor implements Stopable {
     // It also tells the response thread whether an upstream failure has anyone to answer.
     private volatile boolean awaitingResponse = false;
     private volatile long awaitingSinceNanos;
+
+    // Where the current upstream connection stands between requests. An upstream may close a kept one
+    // at any moment, the next request's included, so whoever acts on its end first has to win: every
+    // step that both threads could take is a compareAndSet.
+    private enum Upstream {
+        /** No request: its end closes the client's connection too. */
+        IDLE,
+        /** That happened. */
+        ENDED,
+        /** A request came and was not sent yet: any request can go over a new connection instead. */
+        PREPARING,
+        /** A GET or HEAD without a body went out on a kept connection, and nothing of a response came:
+         *  it can be sent again on a new one. */
+        RESENDABLE,
+        /** The connection ended in one of the two states before: the request thread makes a new one. */
+        TO_REPLACE,
+        /** A request is in flight that must not be sent twice: the end of the connection is a 502. */
+        IN_FLIGHT
+    }
+    private final AtomicReference<Upstream> upstream = new AtomicReference<>(Upstream.IN_FLIGHT);
 
     // How long one side of a WebSocket waits for the other to finish once its own direction ended,
     // so the answer to a close frame still gets through.
@@ -184,6 +205,35 @@ public class PassRequestExecutor implements Stopable {
         this.awaitingResponse = awaitingResponse;
     }
 
+    /** The upstream connection ended while idle: whether the client's is to be closed with it. */
+    boolean endsIdle(){
+        return upstream.compareAndSet(Upstream.IDLE, Upstream.ENDED);
+    }
+
+    /**
+     * The upstream connection ended: whether the request thread goes on with a new one.
+     *
+     * @param sent also when the request was sent, if it can be sent again
+     */
+    boolean replacesUpstream(boolean sent){
+        boolean replaced = upstream.compareAndSet(Upstream.PREPARING, Upstream.TO_REPLACE)
+                || sent && upstream.compareAndSet(Upstream.RESENDABLE, Upstream.TO_REPLACE)
+                || upstream.get() == Upstream.TO_REPLACE;
+        if (replaced) LockSupport.unpark(this.thisThread);
+        return replaced;
+    }
+
+    /** Something came from the upstream: whether it is the beginning of an answer to a request. */
+    boolean responseStarts(){
+        return upstream.compareAndSet(Upstream.RESENDABLE, Upstream.IN_FLIGHT) || upstream.get() == Upstream.IN_FLIGHT;
+    }
+
+    /** The final response was relayed. */
+    void responseEnded(){
+        this.upstream.set(Upstream.IDLE);
+        setAwaitingResponse(false);
+    }
+
     boolean isWebSocketRequest(){
         return this.webSocketRequest;
     }
@@ -195,7 +245,7 @@ public class PassRequestExecutor implements Stopable {
         if (client != null) client.setSoTimeout(WEBSOCKET_IDLE_TIMEOUT_MS);
         if (server != null) server.setSoTimeout(WEBSOCKET_IDLE_TIMEOUT_MS);
         this.upgraded = true;
-        this.awaitingResponse = false;
+        responseEnded();
         LockSupport.unpark(this.thisThread);
     }
 
@@ -277,7 +327,7 @@ public class PassRequestExecutor implements Stopable {
     // Resolved owner identifier for the current/most-recent request on this connection (see
     // ReverseProxyServer.resolveIdentifier()) — used to tag HttpEvents with their true owner instead
     // of the raw client IP, so the live monitor can't cross-leak traffic between two accounts
-    // sharing an egress IP. null until the first successful getVirtualHosts() call.
+    // sharing an egress IP. null until the first request's headers were read.
     public String getOwnerIdentifier(){
         return this.ownerIdentifier;
     }
@@ -368,6 +418,8 @@ public class PassRequestExecutor implements Stopable {
                     return;
                 }
 
+                if (this.upstream.getAndUpdate(u -> u == Upstream.ENDED ? u : Upstream.PREPARING) == Upstream.ENDED) return;
+
                 // client hints for the embedding application's error-page renderer (e.g. locale)
                 String acceptLanguage = requestHeaders.getHeaderValueAsString(HTTP.HEADER.ACCEPT_LANGUAGE);
                 String cookieHeader = requestHeaders.getHeaderValueAsString(HTTP.HEADER.COOKIE);
@@ -453,6 +505,12 @@ public class PassRequestExecutor implements Stopable {
                         forceCloseServerSocket();
                     }
                     if (Rewriting.mock(plan, httpRequest, clientIn, clientOut, this.ownerIdentifier, rid, this.monitored)) break;
+                    if (!this.upstream.compareAndSet(Upstream.PREPARING, Upstream.IDLE)) {
+                        // It ended meanwhile; the next request makes a new one.
+                        socketGeneration.incrementAndGet();
+                        forceCloseServerSocket();
+                        this.upstream.set(Upstream.IDLE);
+                    }
                     continue;
                 }
                 // Also before routing: a vhost's locations see the changed path.
@@ -503,53 +561,34 @@ public class PassRequestExecutor implements Stopable {
                 }
 
                 //create socket - url matched
-                if (serverSocket == null || targetChanged) {
-
-                    // Bump the generation *before* tearing down the old socket, so a stale child
-                    // woken by forceCloseServerSocket() below immediately observes itself as
-                    // superseded via isCurrentGeneration() instead of racing the new socket's
-                    // (possibly slow, up to connectTimeout) setup.
-                    long myGeneration = socketGeneration.incrementAndGet();
-
-                    //create new server socket - new target route
-                    if (targetChanged && serverSocket != null) forceCloseServerSocket();
-
-                    if (defaultRoute != null) {
-                        this.serverReadTimeout = defaultRoute.readTimeoutMs() > 0 ? defaultRoute.readTimeoutMs() : this.readTimeout;
-                        serverSocket = createDefaultRouteSocket(rid, httpRequest, virtualPath, defaultRoute);
-                    } else {
-                        this.serverReadTimeout = this.readTimeout;
-                        serverSocket = createServerSocket(rid, httpRequest.getHost(), virtualPath, proxy);
-                    }
-                    // Before the response thread starts: whatever it meets from here on answers this request.
-                    setAwaitingResponse(true);
-                    serverIn = new HttpStreamReader(serverSocket.getInputStream(), HTTP.BODY_BUFFER_SIZE);
-                    serverOut = new HttpStreamWriter(serverSocket.getOutputStream());
-
-                    String tName = Thread.currentThread().getName();
-                    if( tName.endsWith("x0") ) tName = tName.substring(0, tName.length()-1) + reqCounter;
-
-                    child =  VThreadExecutor.run(
-                            new PassResponseExecutor(this, serverIn, clientOut, myGeneration)
-                            , tName
-                        );
-
-                }
-
-                setAwaitingResponse(true);
-
+                boolean resendable = !httpRequest.hasBody() && !this.webSocketRequest
+                        && !(plan != null && plan.changesRequestBody())
+                        && ("GET".equals(httpRequest.getMethod()) || "HEAD".equals(httpRequest.getMethod()));
                 // The response thread reads the plan for the response to this same request (set
                 // before the request goes upstream, so before any response to it can arrive).
                 this.rewritePlan = plan;
+                setAwaitingResponse(true);
+                if (serverSocket == null || targetChanged
+                        || !this.upstream.compareAndSet(Upstream.PREPARING, resendable ? Upstream.RESENDABLE : Upstream.IN_FLIGHT)) {
+                    connect(rid, httpRequest, virtualPath, defaultRoute, proxy);
+                }
+
                 // A changed request writes its own headers and body; an upgrade's frames are relayed as they are.
                 HttpStream.Connection rewritten = null;
                 boolean unconditional = plan != null && Rewriting.dropConditions(plan, requestHeaders, httpRequest);
-                if (plan != null && (plan.changesRequest() || unconditional) && !this.webSocketRequest) {
-                    rewritten = Rewriting.request(this.rewritePlan, requestHeaders, httpRequest, clientIn, serverOut, this.ownerIdentifier, rid, this.monitored);
-                } else {
-                    Rewriting.applyToRequest(this.rewritePlan, requestHeaders, this.ownerIdentifier, rid, this.monitored);
-                    //write-req-header
-                    serverOut.writeHeaders(requestHeaders);
+                try {
+                    if (plan != null && (plan.changesRequest() || unconditional) && !this.webSocketRequest) {
+                        rewritten = Rewriting.request(this.rewritePlan, requestHeaders, httpRequest, clientIn, serverOut, this.ownerIdentifier, rid, this.monitored);
+                    } else {
+                        Rewriting.applyToRequest(this.rewritePlan, requestHeaders, this.ownerIdentifier, rid, this.monitored);
+                        //write-req-header
+                        serverOut.writeHeaders(requestHeaders);
+                    }
+                } catch (IOException e) {
+                    if (!replacesUpstream(true)) {
+                        lingerAfterFailedUpload(httpRequest, e);
+                        throw e;
+                    }
                 }
 
                 if (this.webSocketRequest) {
@@ -564,8 +603,14 @@ public class PassRequestExecutor implements Stopable {
                 }
 
                 // Relay request body to server if exists (for an upgraded connection: its frames)
-                HttpStream.Connection connection = rewritten != null ? rewritten
-                        : RelayBody.relayRequestBody(this.ownerIdentifier, rid, HttpStream.Flow.REQ, httpRequest, clientIn, serverOut, this.monitored);
+                HttpStream.Connection connection;
+                try {
+                    connection = rewritten != null ? rewritten
+                            : RelayBody.relayRequestBody(this.ownerIdentifier, rid, HttpStream.Flow.REQ, httpRequest, clientIn, serverOut, this.monitored);
+                } catch (IOException e) {
+                    lingerAfterFailedUpload(httpRequest, e);
+                    throw e;
+                }
                 if (connection == HttpStream.Connection.CLOSE) {
                     this.stop = true;
                 }
@@ -584,7 +629,13 @@ public class PassRequestExecutor implements Stopable {
                 }
 
                 while (this.awaitingResponse && !this.stop) {
-                    LockSupport.park();
+                    if (this.upstream.get() == Upstream.TO_REPLACE) {
+                        logger.debug("{}, the kept upstream connection had ended; sending the request again on a new one", rid);
+                        connect(rid, httpRequest, virtualPath, defaultRoute, proxy);
+                        serverOut.writeHeaders(requestHeaders); // as the rules left them
+                    } else {
+                        LockSupport.park();
+                    }
                 }
 
                 // PassResponseExecutor may have set stop=true (e.g. upstream read timeout) while
@@ -709,7 +760,9 @@ public class PassRequestExecutor implements Stopable {
      */
     void answer(HtmlUtil.Page page, HttpStreamWriter out, boolean responseReported) throws IOException {
         if (this.monitored) {
-            HttpRequest request = receivedRequest();
+            // Not parsed again once reported: this may be the response thread, and the request's may
+            // be changing the headers.
+            HttpRequest request = this.requestReported ? null : receivedRequest();
             reportRequest(request == null ? HttpStream.NONE : request.getHttpStream());
             HttpEvent event = new HttpEvent(this.ownerIdentifier, this.rid,
                     responseReported ? HttpEventType.RES_REWRITE : HttpEventType.RES_HEADER);
@@ -760,6 +813,26 @@ public class PassRequestExecutor implements Stopable {
         }
     }
 
+    /**
+     * For a request whose body could not be sent on to its end, because the upstream ended the
+     * connection: reads what the client still sends, so that the response thread's answer (the
+     * upstream's own, or a 502) is not lost to a reset. How much is left is not known here, so it
+     * ends with the client closing the connection or a pause.
+     */
+    private void lingerAfterFailedUpload(HttpRequest request, IOException failure) {
+        if (!request.hasBody() || this.webSocketRequest
+                || failure instanceof RewriteFailedException || failure instanceof SocketTimeoutException) return;
+        long deadline = System.nanoTime() + DROP_BODY_MAX_MS * 1_000_000;
+        byte[] buffer = new byte[HTTP.BODY_BUFFER_SIZE];
+        try {
+            do {
+                clientSocket.setSoTimeout(DROP_BODY_IDLE_MS); // each time: a response sets it back
+            } while (clientIn.read(buffer) != -1 && System.nanoTime() - deadline < 0);
+        } catch (IOException | RuntimeException e) { // also the fields closeAll() clears when the server stops
+            logger.debug("{}, rest of the request body not read: {}", rid, e.getMessage());
+        }
+    }
+
     private void closeAll(){
 
         if( logger.isDebugEnabled() ){
@@ -781,6 +854,37 @@ public class PassRequestExecutor implements Stopable {
         clientIn = null;
         clientOut = null;
         clientSocket = null;
+    }
+
+    /** Connects to the target of {@code httpRequest}, in place of the current upstream connection if any. */
+    private void connect(String rid, HttpRequest httpRequest, VirtualPath virtualPath, DefaultRoute defaultRoute, InetSocketAddress proxy) throws IOException, BadGatewayException {
+
+        // Bump the generation *before* tearing down the old socket, so a stale child
+        // woken by forceCloseServerSocket() below immediately observes itself as
+        // superseded via isCurrentGeneration() instead of racing the new socket's
+        // (possibly slow, up to connectTimeout) setup.
+        long myGeneration = socketGeneration.incrementAndGet();
+        this.upstream.set(Upstream.IN_FLIGHT); // after the generation: the old child looks at both
+
+        if (serverSocket != null) forceCloseServerSocket();
+
+        if (defaultRoute != null) {
+            this.serverReadTimeout = defaultRoute.readTimeoutMs() > 0 ? defaultRoute.readTimeoutMs() : this.readTimeout;
+            serverSocket = createDefaultRouteSocket(rid, httpRequest, virtualPath, defaultRoute);
+        } else {
+            this.serverReadTimeout = this.readTimeout;
+            serverSocket = createServerSocket(rid, httpRequest.getHost(), virtualPath, proxy);
+        }
+        // Before the response thread starts: whatever it meets from here on answers this request.
+        setAwaitingResponse(true);
+        serverIn = new HttpStreamReader(serverSocket.getInputStream(), HTTP.BODY_BUFFER_SIZE);
+        serverOut = new HttpStreamWriter(serverSocket.getOutputStream());
+
+        String tName = Thread.currentThread().getName();
+        if( tName.endsWith("x0") ) tName = tName.substring(0, tName.length()-1) + reqCounter;
+
+        // The number tells the threads of one request apart, which the registry needs.
+        child = VThreadExecutor.run(new PassResponseExecutor(this, serverIn, clientOut, myGeneration), tName + "g" + myGeneration);
     }
 
     private void forceCloseServerSocket(){

@@ -26,7 +26,7 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 /** The TLS contexts kept between backend connections: sessions are resumed, but no verification is skipped. */
 class SocketUtilsTlsTest {
 
-    private static final String[] PROPERTIES = {"javax.net.ssl.trustStore", "javax.net.ssl.trustStorePassword"};
+    private static final String[] PROPERTIES = {"javax.net.ssl.trustStore", "javax.net.ssl.trustStorePassword", "javax.net.ssl.trustStoreType"};
 
     @TempDir
     Path dir;
@@ -118,5 +118,15 @@ class SocketUtilsTlsTest {
             }
         });
         return server;
+    }
+
+    @Test
+    void aTrustStoreThatCannotBeRead_isAnIOException() throws Exception {
+        try (SSLServerSocket server = server(ca)) {
+            // After the server's context, which reads the store too: the JDK reports the error only once.
+            System.setProperty(PROPERTIES[2], "no-such-type");
+            assertThatThrownBy(() -> session(server, "a.test", false)).isInstanceOf(IOException.class)
+                    .hasMessageContaining("trust store");
+        }
     }
 }

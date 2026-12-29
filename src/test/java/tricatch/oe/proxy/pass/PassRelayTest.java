@@ -460,4 +460,84 @@ class PassRelayTest {
             assertThat(client.get(host, "/").body()).isEqualTo("ok");
         }
     }
+
+    // ── A kept upstream connection that ends as the next request goes out ──
+
+    /** Answers the first request of a connection, then closes it once {@code before} bytes were sent for the second. */
+    private static int closesOnTheSecondRequest(List<String> received, String before) throws Exception {
+        return proxy.http((in, out, socket) -> {
+            for (int i = 0; ; i++) {
+                String head = head(in);
+                if (head.isEmpty()) return;
+                received.add(head.substring(0, head.indexOf("\r\n")));
+                if (i > 0) {
+                    out.write(before.getBytes());
+                    out.flush();
+                    return;
+                }
+                if (head.startsWith("HEAD ")) {
+                    out.write("HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n".getBytes());
+                    out.flush();
+                } else {
+                    reply(out, "ok");
+                }
+            }
+        });
+    }
+
+    @Test
+    void aGetOnAConnectionTheBackendJustClosed_isSentAgainOnce() throws Exception {
+        for (String method : List.of("GET", "HEAD")) {
+            List<String> received = new CopyOnWriteArrayList<>();
+            routeAll(closesOnTheSecondRequest(received, ""));
+            try (Client client = proxy.client(HOST)) {
+                assertThat(client.get(HOST, "/1").status()).contains(" 200 ");
+                client.send(method + " /2 HTTP/1.1\r\nHost: " + HOST + "\r\n\r\n");
+                assertThat(head(client.in)).contains(" 200 ");
+                if (method.equals("GET")) client.in.readNBytes(2);
+                // And the connection goes on.
+                assertThat(client.get(HOST, "/3").status()).contains(" 200 ");
+            }
+            assertThat(received).containsExactly("GET /1 HTTP/1.1", method + " /2 HTTP/1.1", method + " /2 HTTP/1.1",
+                    "GET /3 HTTP/1.1", "GET /3 HTTP/1.1");
+        }
+    }
+
+    @Test
+    void whatMayHaveBeenDone_isNotSentAgain() throws Exception {
+        // A method that changes something, and a GET whose response had begun.
+        for (String[] c : new String[][]{{"POST", ""}, {"DELETE", ""}, {"GET", "HTTP/1.1 200 OK\r\nX: "}}) {
+            List<String> received = new CopyOnWriteArrayList<>();
+            routeAll(closesOnTheSecondRequest(received, c[1]));
+            try (Client client = proxy.client(HOST)) {
+                assertThat(client.get(HOST, "/1").status()).contains(" 200 ");
+                client.send(c[0] + " /2 HTTP/1.1\r\nHost: " + HOST + "\r\n\r\n");
+                assertThat(client.read().status()).as(c[0]).contains(" 502 ");
+            }
+            assertThat(received).hasSize(2);
+        }
+        // Nor one on a new connection.
+        List<String> received = new CopyOnWriteArrayList<>();
+        routeAll(proxy.http((in, out, socket) -> received.add(head(in))));
+        try (Client client = proxy.client(HOST)) {
+            assertThat(client.get(HOST, "/").status()).contains(" 502 ");
+        }
+        assertThat(received).hasSize(1);
+    }
+
+    @Test
+    void aBackendThatEndsDuringAnUpload_leavesTheClientA502() throws Exception {
+        routeAll(proxy.http((in, out, socket) -> {
+            head(in);
+            in.readNBytes(1000);
+        }));
+        for (int i = 0; i < 15; i++) {
+            try (Client client = proxy.client(HOST)) {
+                client.send("POST / HTTP/1.1\r\nHost: " + HOST + "\r\nContent-Length: 3000000\r\n\r\n");
+                client.out.write(new byte[3_000_000]);
+                client.out.flush();
+                assertThat(client.read().status()).contains(" 502 ");
+            }
+        }
+    }
 }

@@ -39,6 +39,8 @@ public class PassResponseExecutor implements Stopable {
     private String rid;
     // Whether a RES_HEADER event told of the current response.
     private boolean responseReported = false;
+    // The request thread goes on without this one, on a new upstream connection.
+    private boolean replaced = false;
 
     public PassResponseExecutor(PassRequestExecutor passRequestExecutor, HttpStreamReader serverIn, HttpStreamWriter clientOut, long socketGeneration){
         this.passRequestExecutor = passRequestExecutor;
@@ -74,16 +76,18 @@ public class PassResponseExecutor implements Stopable {
                 // Fresh buffer per response: queued HttpEvent serializes async; reusing one HeaderLines lets the next readHeaders(clear) wipe it first.
                 HeaderLines responseHeaders = new HeaderLines(HTTP.INIT_HEADER_LINES);
 
-                awaitResponseStart();
+                // Without an answer's first byte, a kept connection's end need not be an error.
+                boolean data = awaitResponseStart();
+                if (!(data && isCurrentGeneration() && passRequestExecutor.responseStarts())
+                        && (endIfNoRequestIsWaiting() || leavesToReplace(true))) return;
 
                 //read-res-header
                 bytesRead = serverIn.readHeaders(responseHeaders, HTTP.MAX_HEADER_LENGTH);
 
                 this.rid = this.passRequestExecutor.getRid();
 
-                // Nobody to answer: a replaced target, or the upstream ending an idle keep-alive
-                // connection (a close, or an unsolicited 408). Bytes written now would be taken
-                // for the answer to the client's next request.
+                // Nobody to answer: a replaced target. Bytes written now would be taken for the
+                // answer to the client's next request.
                 if (endIfNoRequestIsWaiting()) return;
 
                 if (bytesRead == -1) {
@@ -195,7 +199,7 @@ public class PassResponseExecutor implements Stopable {
                 boolean closing = passRequestExecutor.isStop() || response.shouldCloseConnection();
                 // stop first: the request thread may read both as soon as awaitingResponse turns false.
                 if (closing) passRequestExecutor.setStop(true);
-                passRequestExecutor.setAwaitingResponse(false);
+                passRequestExecutor.responseEnded();
                 if (closing) break;
 
                 LockSupport.unpark(this.passRequestExecutor.getThread());
@@ -212,11 +216,12 @@ public class PassResponseExecutor implements Stopable {
                 logger.error("{}, Failed to write 502 response: {}", this.rid, io.getMessage());
             }
         } catch (SocketTimeoutException e) {
-            if (endIfNoRequestIsWaiting()) return;
+            // Not sent again when it was sent: the upstream may be working on it.
+            if (endIfNoRequestIsWaiting() || leavesToReplace(false)) return;
             logger.error(this.passRequestExecutor.getUid() + ", " + e.getMessage());
             if (!responseHeaderSent) writeGatewayTimeoutIfPossible();
         } catch (SocketException e){
-            if (endIfNoRequestIsWaiting()) return;
+            if (endIfNoRequestIsWaiting() || leavesToReplace(true)) return;
             if (responseHeaderSent) {
                 // Usually the client left in the middle of the body.
                 logger.debug("{}, relay ended: {}", this.passRequestExecutor.getUid(), e.getMessage());
@@ -229,7 +234,7 @@ public class PassResponseExecutor implements Stopable {
             }
             if (!responseHeaderSent) writeBadGatewayIfPossible(e);
         } catch (IOException e) {
-            if (endIfNoRequestIsWaiting()) return;
+            if (endIfNoRequestIsWaiting() || leavesToReplace(true)) return;
             logger.error( this.passRequestExecutor.getUid() + ", " + e.getMessage(), e);
             if (!responseHeaderSent) writeBadGatewayIfPossible(e);
         } catch (IllegalArgumentException e) {
@@ -246,7 +251,7 @@ public class PassResponseExecutor implements Stopable {
             }
             // By generation, not by getChildThread(): that still names this thread while its
             // replacement is connecting, and not yet while this one is only just being started.
-            if (isCurrentGeneration()) {
+            if (!replaced && isCurrentGeneration()) {
                 passRequestExecutor.setStop(true);
                 LockSupport.unpark(this.passRequestExecutor.getThread());
             }
@@ -257,12 +262,15 @@ public class PassResponseExecutor implements Stopable {
     /**
      * Waits for the first byte of the next response, with the read timeout counted from when the
      * request was last being sent - see PassRequestExecutor.remainingResponseWait().
+     *
+     * @return false when the connection ended instead
      */
-    private void awaitResponseStart() throws IOException {
+    private boolean awaitResponseStart() throws IOException {
         boolean shortened = false;
+        boolean data;
         while (true) {
             try {
-                serverIn.awaitData();
+                data = serverIn.awaitData();
                 break;
             } catch (SocketTimeoutException e) {
                 int left = isCurrentGeneration() ? passRequestExecutor.remainingResponseWait() : 0;
@@ -271,7 +279,14 @@ public class PassResponseExecutor implements Stopable {
                 shortened = true;
             }
         }
-        if (shortened) passRequestExecutor.setServerSoTimeout(passRequestExecutor.getServerReadTimeout());
+        if (shortened && data) passRequestExecutor.setServerSoTimeout(passRequestExecutor.getServerReadTimeout());
+        return data;
+    }
+
+    /** Whether the request thread goes on with a new connection, now that this one ended. */
+    private boolean leavesToReplace(boolean sent) {
+        replaced = isCurrentGeneration() && passRequestExecutor.replacesUpstream(sent);
+        return replaced;
     }
 
     /**
@@ -280,7 +295,8 @@ public class PassResponseExecutor implements Stopable {
      */
     private boolean endIfNoRequestIsWaiting() {
         if (!isCurrentGeneration()) return true; // superseded: the client belongs to the newer generation
-        if (passRequestExecutor.isAwaitingResponse()) return false;
+        // An idle connection's end: a close, a timeout, or an unsolicited 408.
+        if (!passRequestExecutor.endsIdle()) return false;
         logger.debug("{}, upstream ended an idle connection", this.rid);
         passRequestExecutor.closeIdleClient();
         return true;

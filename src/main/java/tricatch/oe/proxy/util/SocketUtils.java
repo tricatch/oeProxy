@@ -223,7 +223,13 @@ public class SocketUtils {
         TrustStoreState now = TrustStoreState.now(); // before the store is read
         Verifying v = verifying;
         if (v == null || now == null || !now.equals(v.store())) {
-            verifying = v = new Verifying(now, context(new VerifyingTrustManager(loadDefaultTrustManager())));
+            X509TrustManager defaults;
+            try {
+                defaults = loadDefaultTrustManager();
+            } catch (IllegalStateException e) {
+                throw new IOException("the trust store cannot be read: " + e.getCause(), e);
+            }
+            verifying = v = new Verifying(now, context(new VerifyingTrustManager(defaults)));
         }
         return v.context();
     }
