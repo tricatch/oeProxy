@@ -6,6 +6,7 @@ import tricatch.oe.proxy.http.HTTP;
 import java.io.Closeable;
 import java.io.IOException;
 import java.io.InputStream;
+import java.net.SocketTimeoutException;
 
 /**
  * Buffered line/byte reader over a socket InputStream.
@@ -25,6 +26,14 @@ public class HttpStreamReader implements Closeable {
     private int pos = 0;
     private int count = 0;
     private volatile long lastReadNanos = System.nanoTime();
+    private volatile OnTimeout onTimeout = null;
+
+    /** Decides what a read that timed out does; it may set another timeout first. */
+    @FunctionalInterface
+    public interface OnTimeout {
+        /** @return whether to go on reading; false lets the SocketTimeoutException through */
+        boolean readAgain() throws IOException;
+    }
 
     /**
      * Creates HttpStreamReader with specified buffer size
@@ -37,10 +46,30 @@ public class HttpStreamReader implements Closeable {
     }
 
     private int fill() throws IOException {
+        // Empty before the read: after one that times out, the bytes consumed long ago would
+        // otherwise be taken for new ones.
         pos = 0;
-        count = in.read(buf, 0, buf.length);
-        lastReadNanos = System.nanoTime();
+        count = 0;
+        count = readIn(buf, 0, buf.length);
         return count;
+    }
+
+    private int readIn(byte[] b, int off, int len) throws IOException {
+        while (true) {
+            try {
+                int n = in.read(b, off, len);
+                lastReadNanos = System.nanoTime();
+                return n;
+            } catch (SocketTimeoutException e) {
+                OnTimeout handler = onTimeout;
+                if (handler == null || !handler.readAgain()) throw e;
+            }
+        }
+    }
+
+    /** Sets who is asked when a read times out, in the middle of a message as well; null for nobody. */
+    public void setOnTimeout(OnTimeout onTimeout) {
+        this.onTimeout = onTimeout;
     }
 
     /** {@link System#nanoTime()} of the last time data (or the end of the stream) arrived. */
@@ -74,11 +103,7 @@ public class HttpStreamReader implements Closeable {
 
         if (pos >= count) {
             // Bypass the internal buffer for large reads once it's drained, same as BufferedInputStream.
-            if (len >= buf.length) {
-                int n = in.read(b, off, len);
-                lastReadNanos = System.nanoTime();
-                return n;
-            }
+            if (len >= buf.length) return readIn(b, off, len);
             if (fill() == -1) return -1;
         }
 

@@ -53,6 +53,7 @@ public class SocketUtils {
             String name = "Proxy " + proxy.getHostString() + ":" + proxy.getPort();
             try {
                 if (endpoint.isUnresolved()) throw new IOException("unknown host");
+                socket.setTcpNoDelay(true);
                 socket.connect(endpoint, connectTimeout);
             } catch (IOException e) {
                 throw new IOException(name + " cannot be reached: " + e.getMessage(), e);
@@ -79,6 +80,7 @@ public class SocketUtils {
             Socket socket = new Socket();
             try {
                 socket.setSoTimeout(readTimeout);
+                socket.setTcpNoDelay(true); // see SSLPassServer
                 socket.connect(endpoint, connectTimeout);
                 return socket;
             } catch (SocketTimeoutException e) {

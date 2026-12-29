@@ -69,4 +69,14 @@ class ReverseProxyServerReloadTest {
         ReverseProxyServer.getVirtualHosts(null, null);
         assertThat(loads[0]).isEqualTo(1);
     }
+
+    @Test
+    void anEmptyDocument_clearsTheRoutes() throws Exception {
+        ReverseProxyServer.setDefaultOwner(OWNER);
+        for (String empty : new String[]{ReverseProxyServer.mergeVhostYaml(java.util.List.of()), "# nothing\n"}) {
+            ReverseProxyServer.setVirtualHosts(OWNER, yaml("old.test"));
+            ReverseProxyServer.setVirtualHosts(OWNER, empty);
+            assertThat(ReverseProxyServer.getVirtualHosts(null, null)).isEmpty();
+        }
+    }
 }

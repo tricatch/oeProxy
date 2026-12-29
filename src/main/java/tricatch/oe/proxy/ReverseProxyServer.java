@@ -415,6 +415,8 @@ public class ReverseProxyServer {
         Yaml yamlVirtualHost = new Yaml(constructorVirtualHost, representer);
 
         VirtualHost virtualHost = yamlVirtualHost.load(virtualHostsConfigYaml);
+        // An empty document (mergeVhostYaml's "" for no vhost at all) is a table without routes.
+        if (virtualHost == null) return new VirtualHosts();
 
         var converted = VirtualHostUtil.convert(virtualHost.getVirtual());
         requireInternalUpstreams(converted, internalOnlyUpstream);

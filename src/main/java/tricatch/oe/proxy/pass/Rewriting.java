@@ -77,8 +77,13 @@ final class Rewriting {
     /** How long the rest of a response body that is not sent on is read, before its connection is given up. */
     private static final int DROP_RESPONSE_MS = 2000;
 
+    private static final byte[] CONTINUE = "HTTP/1.1 100 Continue\r\n\r\n".getBytes(StandardCharsets.US_ASCII);
+
     /** The headers a 304 answers. */
     private static final List<String> CONDITIONS = List.of("If-None-Match", "If-Modified-Since");
+
+    /** The headers a 206 answers. */
+    private static final List<String> RANGES = List.of("Range", "If-Range");
 
     private Rewriting() {}
 
@@ -95,7 +100,7 @@ final class Rewriting {
      *
      * @throws RewriteFailedException when a rule makes no usable URL; the request's body is read by then
      */
-    static HttpRequest url(RewritePlan plan, HeaderLines headers, HttpRequest request, HttpStreamReader in,
+    static HttpRequest url(RewritePlan plan, HeaderLines headers, HttpRequest request, HttpStreamReader in, HttpStreamWriter clientOut,
                            String owner, String rid, boolean monitored) throws IOException {
         String from = request.getPath();
         if (plan == null || !plan.changesUrl() || !from.startsWith("/")) return request;
@@ -109,6 +114,7 @@ final class Rewriting {
         if (!to.startsWith("/")) {
             // Read to its end, or closing the connection could cost the client the answer.
             if (request.getHttpStream() != HttpStream.WEBSOCKET) {
+                askForBody(headers, request, clientOut);
                 RelayBody.relayRequestBody(owner, rid, HttpStream.Flow.REQ, request, in,
                         new HttpStreamWriter(OutputStream.nullOutputStream()), monitored);
             }
@@ -116,6 +122,19 @@ final class Rewriting {
         }
         headers.set(0, new ByteBuffer((request.getMethod() + " " + to + " " + request.getVersion()).getBytes(StandardCharsets.US_ASCII)));
         return request.withPath(to);
+    }
+
+    /**
+     * Tells a client that waits for "100 Continue" to send its body, before the proxy reads it with
+     * no upstream to say so. The request no longer asks for one afterwards.
+     */
+    static void askForBody(HeaderLines headers, HttpRequest request, HttpStreamWriter clientOut) throws IOException {
+        String expect = headers.getHeaderValueAsString("Expect".getBytes(StandardCharsets.US_ASCII));
+        if (expect == null || !request.hasBody()) return;
+        headers.removeHeadersNamed("Expect");
+        if (!expect.trim().equalsIgnoreCase("100-continue") || !"HTTP/1.1".equals(request.getVersion())) return;
+        clientOut.write(CONTINUE);
+        clientOut.flush();
     }
 
     /**
@@ -167,20 +186,39 @@ final class Rewriting {
     /**
      * Makes a conditional GET or HEAD unconditional when {@code plan} changes the response: a 304
      * would have the browser show its cached copy, which the rules did not change. Other methods
-     * keep their conditions, which guard a change there.
+     * keep their conditions, which guard a change there. A body to change is asked for as a whole:
+     * a rule cannot be applied to a part, nor would the part's Content-Range fit the result.
      *
      * @return whether a header was removed
      */
     static boolean dropConditions(RewritePlan plan, HeaderLines headers, HttpRequest request) {
         if (request.getHttpStream() == HttpStream.WEBSOCKET || !("GET".equals(request.getMethod()) || "HEAD".equals(request.getMethod()))) return false;
         if (plan.status() == null && plan.responseHeaders().isEmpty() && !plan.changesResponseBody()) return false;
+        boolean dropped = drop(headers, CONDITIONS);
+        if (plan.changesResponseBody()) dropped |= drop(headers, RANGES);
+        return dropped;
+    }
+
+    private static boolean drop(HeaderLines headers, List<String> names) {
         boolean dropped = false;
-        for (String name : CONDITIONS) {
+        for (String name : names) {
             if (!headers.hasHeader(name.getBytes(StandardCharsets.US_ASCII))) continue;
             headers.removeHeadersNamed(name);
             dropped = true;
         }
         return dropped;
+    }
+
+    /**
+     * Keeps a changed response out of caches: the browser would go on using it once the rule is off,
+     * and with the upstream's validators even a 304 would confirm it. Before the rules' own headers,
+     * so that a rule can still set these.
+     */
+    private static void preventCaching(HeaderLines headers) {
+        headers.removeHeadersNamed("ETag");
+        headers.removeHeadersNamed("Last-Modified");
+        headers.removeHeadersNamed("Expires");
+        headers.setHeaderLine("Cache-Control: no-store");
     }
 
     private static void requestHeaders(RewritePlan plan, HeaderLines headers) {
@@ -211,8 +249,7 @@ final class Rewriting {
                 request.getContentLength(), plan.requestWhole(), plan.requestReplace(),
                 setsHeader(plan.requestHeaders(), "Content-Encoding"),
                 owner, rid, plan, monitored, HttpEventType.REQ_REWRITE, HttpEventType.REQ_BODY);
-        // The body is read before the headers go out: a client waiting for "100 Continue" would
-        // wait for nothing (curl gives up waiting after a second and sends it anyway).
+        // The body is read before the headers go out; see askForBody.
         if (message.hasBody) headers.removeHeadersNamed("Expect");
         // Read to its end, however long the upload takes, so the client's connection stays in step.
         return message.send(out, relay, () -> relay.relay(new HttpStreamWriter(OutputStream.nullOutputStream())));
@@ -235,6 +272,8 @@ final class Rewriting {
             status = plan.status();
             setStatus(headers, response.getVersion(), status);
         }
+        // Not for a delay alone, which leaves the response as it is.
+        if (plan.status() != null || !plan.responseHeaders().isEmpty() || plan.changesResponseBody()) preventCaching(headers);
         plan.applyResponseHeaders(headers);
 
         boolean bodyAllowed = !head && status != 204 && status != 304;
@@ -325,6 +364,7 @@ final class Rewriting {
         int status = plan.status() == null ? 200 : plan.status();
         HeaderLines headers = new HeaderLines(8);
         headers.add(new ByteBuffer(("HTTP/1.1 " + status + " " + REASONS.getOrDefault(status, "Status")).getBytes(StandardCharsets.US_ASCII)));
+        headers.setHeaderLine("Cache-Control: no-store"); // see preventCaching
         plan.applyResponseHeaders(headers);
 
         String note = null;
@@ -559,6 +599,7 @@ final class Rewriting {
         byte[] plain = decode(body, encoding == null ? "" : encoding.trim().toLowerCase(Locale.ROOT));
         Charset charset = charset(contentType);
         if (charset == null) throw new NoteException(RewriteRules.N_BODY_BINARY);
+        if (!charset.canEncode()) throw new NoteException(RewriteRules.N_BODY_CHARSET); // Java only reads it (ISO-2022-CN)
         String text;
         try {
             text = charset.newDecoder()

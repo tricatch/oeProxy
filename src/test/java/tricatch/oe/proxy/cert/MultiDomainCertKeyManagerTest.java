@@ -191,4 +191,27 @@ class MultiDomainCertKeyManagerTest {
             .as("a no-SNI handshake is not an error")
             .noneMatch(e -> e.getLevel().isGreaterOrEqual(ch.qos.logback.classic.Level.WARN));
     }
+
+    @Test
+    void aCertificateAboutToExpire_isReplaced() throws Exception {
+        CertificateKeyPair root = new RootCertificateCreator().generateRootCertificate("test-root-ca");
+        java.time.Instant[] now = {java.time.Instant.now()};
+        MultiDomainCertKeyManager manager = new MultiDomainCertKeyManager(root.getCertificate(), root.getPrivateKey(), () -> now[0]);
+        SSLSocket socket = new FakeSslSocket(new FakeSniSession("long.example.com"));
+
+        String alias = manager.chooseServerAlias("RSA", null, socket);
+        X509Certificate first = manager.getCertificateChain(alias)[0];
+        java.time.Instant end = first.getNotAfter().toInstant();
+
+        now[0] = end.minus(java.time.Duration.ofDays(3));
+        manager.chooseServerAlias("RSA", null, socket);
+        assertThat(manager.getCertificateChain(alias)[0]).isSameAs(first);
+
+        now[0] = end.minus(java.time.Duration.ofHours(1));
+        manager.chooseServerAlias("RSA", null, socket);
+        X509Certificate second = manager.getCertificateChain(alias)[0];
+        assertThat(second).isNotEqualTo(first);
+        second.verify(root.getCertificate().getPublicKey());
+        assertThat(manager.getPrivateKey(alias)).isNotNull();
+    }
 }

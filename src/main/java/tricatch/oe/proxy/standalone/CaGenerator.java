@@ -4,6 +4,9 @@ import io.github.tricatch.gotpache.cert.CertificateKeyPair;
 import io.github.tricatch.gotpache.cert.KeyTool;
 import io.github.tricatch.gotpache.cert.RootCertificateCreator;
 
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
+
 import java.io.IOException;
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -17,6 +20,8 @@ import java.nio.file.attribute.PosixFilePermissions;
  * CLI produces are byte-for-byte the same shape an embedding application itself writes.
  */
 public class CaGenerator {
+
+    private static final Logger logger = LoggerFactory.getLogger(CaGenerator.class);
 
     public static final String DEFAULT_NAME = "oeProxy Local CA";
     static final String CERT_FILE = "ca.cer";
@@ -60,9 +65,12 @@ public class CaGenerator {
 
         KeyTool keyTool = new KeyTool();
         keyTool.writeCertificate(rootCert.getCertificate(), outDir.toString(), CERT_FILE);
-        keyTool.writePrivateKey(rootCert.getPrivateKey(), outDir.toString(), KEY_FILE);
-
+        // Restricted while it is still empty: nobody else may open it before the key is in it. A file
+        // that is there already is replaced, or one opened earlier would show the new key.
+        Files.deleteIfExists(keyPath);
+        Files.createFile(keyPath);
         restrictToOwner(keyPath);
+        keyTool.writePrivateKey(rootCert.getPrivateKey(), outDir.toString(), KEY_FILE);
 
         return new Result(certPath.toAbsolutePath(), keyPath.toAbsolutePath());
     }
@@ -73,7 +81,9 @@ public class CaGenerator {
     private static void restrictToOwner(Path file) {
         try {
             Files.setPosixFilePermissions(file, PosixFilePermissions.fromString("rw-------"));
-        } catch (UnsupportedOperationException | IOException ignored) {
+        } catch (UnsupportedOperationException ignored) {
+        } catch (IOException e) {
+            logger.warn("{} may be readable by other users, its permissions cannot be restricted: {}", file, e.toString());
         }
     }
 }

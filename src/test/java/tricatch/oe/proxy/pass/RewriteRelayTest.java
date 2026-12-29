@@ -640,6 +640,7 @@ class RewriteRelayTest {
         try (Client client = proxy.client(HOST)) {
             String json = "{\"role\":\"user\"}";
             client.send("POST /edit HTTP/1.1\r\nHost: " + HOST + "\r\nExpect: 100-continue\r\nContent-Length: " + json.length() + "\r\n\r\n" + json);
+            assertThat(head(client.in)).startsWith("HTTP/1.1 100 ");
             assertThat(client.read().body()).isEqualTo("ok");
             // A chunked request body is sent with a length.
             client.send("POST /whole HTTP/1.1\r\nHost: " + HOST + "\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n0\r\n\r\n");
@@ -1126,5 +1127,104 @@ class RewriteRelayTest {
 
     private static HttpEvent first(List<HttpEvent> events, HttpEventType type) {
         return events.stream().filter(e -> e.getType() == type).findFirst().orElseThrow();
+    }
+
+    @Test
+    void aChangedResponse_isKeptOutOfCaches_unlessARuleSaysOtherwise() throws Exception {
+        routeAll(proxy.http((in, out, socket) -> {
+            while (!head(in).isEmpty()) {
+                reply(out, "ETag: \"1\"\r\nLast-Modified: Thu, 01 Jan 2026 00:00:00 GMT\r\nCache-Control: max-age=600\r\n", "upstream");
+            }
+        }));
+        rules("""
+                - match: { host: HOST, path: /body }
+                  response: { body: { replace: [ { find: up, with: down } ] } }
+                - match: { host: HOST, path: /own }
+                  response: { header: [ "Cache-Control: max-age=5", "ETag: mine" ] }
+                - match: { host: HOST, path: /slow }
+                  response: { delay: 1 }
+                - match: { host: HOST, path: /mock }
+                  response: { mock: true, status: 301, header: [ "Location: /x" ] }
+                """);
+        try (Client client = proxy.client(HOST)) {
+            Response body = client.get(HOST, "/body");
+            assertThat(body.body()).isEqualTo("downstream");
+            assertThat(body.headers()).contains("Cache-Control: no-store").doesNotContain("ETag", "Last-Modified", "max-age");
+            assertThat(client.get(HOST, "/own").headers()).contains("Cache-Control: max-age=5", "ETag: mine").doesNotContain("no-store");
+            assertThat(client.get(HOST, "/mock").headers()).contains(" 301 ", "Cache-Control: no-store");
+            for (String unchanged : List.of("/slow", "/other")) {
+                assertThat(client.get(HOST, unchanged).headers()).contains("ETag: \"1\"", "max-age=600").doesNotContain("no-store");
+            }
+        }
+    }
+
+    @Test
+    void aRangeOfABodyToChange_isAskedForAsAWhole() throws Exception {
+        List<String> heads = new CopyOnWriteArrayList<>();
+        routeAll(proxy.http((in, out, socket) -> {
+            for (String head; !(head = head(in)).isEmpty(); ) {
+                heads.add(head);
+                reply(out, "upstream");
+            }
+        }));
+        rules("""
+                - match: { host: HOST, path: /body }
+                  response: { body: { text: replaced } }
+                - match: { host: HOST, path: /header }
+                  response: { header: [ "X-Seen: 1" ] }
+                """);
+        try (Client client = proxy.client(HOST)) {
+            for (String path : List.of("/body", "/header")) {
+                client.send("GET " + path + " HTTP/1.1\r\nHost: " + HOST + "\r\nRange: bytes=0-\r\nIf-Range: x\r\n\r\n");
+                assertThat(client.read().status()).contains(" 200 ");
+            }
+        }
+        assertThat(heads.get(0)).doesNotContain("Range");
+        assertThat(heads.get(1)).contains("Range: bytes=0-", "If-Range: x");
+    }
+
+    @Test
+    void aClientThatWaitsFor100Continue_isAskedForTheBodyByTheProxy() throws Exception {
+        List<String> bodies = new CopyOnWriteArrayList<>();
+        routeAll(proxy.http((in, out, socket) -> {
+            for (String head; !(head = head(in)).isEmpty(); ) {
+                assertThat(head).doesNotContain("Expect");
+                bodies.add(new String(in.readNBytes(contentLength(head)), StandardCharsets.UTF_8));
+                reply(out, "ok");
+            }
+        }));
+        rules("""
+                - match: { host: HOST, path: /mock }
+                  response: { mock: true, body: { text: mock } }
+                - match: { host: HOST, path: /edit }
+                  request: { body: { replace: [ { find: a, with: b } ] } }
+                - match: { host: HOST, path: /url }
+                  request: { url: { replace: [ { find: /url, with: broken } ] } }
+                """);
+        try (Client client = proxy.client(HOST)) {
+            for (String path : List.of("/mock", "/edit", "/edit", "/url")) {
+                client.send("POST " + path + " HTTP/1.1\r\nHost: " + HOST + "\r\nExpect: 100-continue\r\nContent-Length: 3\r\n\r\n");
+                assertThat(head(client.in)).as(path).isEqualTo("HTTP/1.1 100 Continue\r\n\r\n");
+                client.send("aaa");
+                Response response = client.read();
+                if (path.equals("/url")) assertThat(response.status()).contains(" 502 ");
+                else assertThat(response.body()).isEqualTo(path.equals("/mock") ? "mock" : "ok");
+            }
+        }
+        assertThat(bodies).containsExactly("bbb", "bbb");
+    }
+
+    @Test
+    void aCharsetJavaCannotWrite_isSentAsReceived() throws Exception {
+        routeAll(proxy.http((in, out, socket) -> {
+            while (!head(in).isEmpty()) reply(out, "Content-Type: text/html; charset=ISO-2022-CN\r\n", "upstream");
+        }));
+        rules("""
+                - match: { host: HOST }
+                  response: { body: { replace: [ { find: up, with: down } ] } }
+                """);
+        try (Client client = proxy.client(HOST)) {
+            assertThat(client.get(HOST, "/").body()).isEqualTo("upstream");
+        }
     }
 }

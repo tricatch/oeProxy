@@ -250,7 +250,7 @@ public class HttpEventManager {
         // this clientId could otherwise land its new channel in a ChannelConsumers instance this
         // unsubscribe is dropping. computeIfPresent keeps it atomic per key.
         clientConsumers.computeIfPresent(clientId, (id, cc) -> {
-            cc.remove(channelId);
+            cc.remove(channelId, consumer); // not a later one that took the channel over
             return cc.isEmpty() ? null : cc;
         });
 

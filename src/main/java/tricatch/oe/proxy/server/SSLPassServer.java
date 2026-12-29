@@ -95,6 +95,8 @@ public class SSLPassServer implements Runnable {
 
                 try {
                     socket.setSoTimeout(https.getReadTimeout());
+                    // Headers and body are flushed apart: the body would wait for the other side's delayed ACK.
+                    socket.setTcpNoDelay(true);
                     // Layered, so that the connection below stays at hand: closing it alone is how a
                     // response that broke off is told from one that ended (see abortClient).
                     SSLSocket sslSocket = (SSLSocket) sslSocketFactory.createSocket(socket, null, true); // server side

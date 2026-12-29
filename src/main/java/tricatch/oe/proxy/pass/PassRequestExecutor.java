@@ -57,7 +57,14 @@ public class PassRequestExecutor implements Stopable {
     // own (longer) socket timeout instead of the configurable connectTimeout/readTimeout used for
     // everything else. Not yet admin-configurable like those two — just named here for now so the
     // value isn't a duplicated magic number.
-    private static final int WEBSOCKET_IDLE_TIMEOUT_MS = 1000 * 60 * 5;
+    static final int WEBSOCKET_IDLE_TIMEOUT_MS = 1000 * 60 * 5;
+    private static volatile int webSocketIdleTimeoutMs = WEBSOCKET_IDLE_TIMEOUT_MS;
+
+    /** For tests. */
+    static void setWebSocketIdleTimeoutMs(int millis) {
+        webSocketIdleTimeoutMs = millis;
+    }
+
     // How long a response that has begun may pause (an event stream without a heartbeat, say), when
     // the read timeout, which its beginning has to meet, is not longer.
     private static final int RESPONSE_PAUSE_TIMEOUT_MS = 1000 * 60 * 5;
@@ -75,6 +82,8 @@ public class PassRequestExecutor implements Stopable {
     // The default route the current server socket was opened for; null for a vhost's socket.
     private DefaultRoute preDefaultRoute = null;
     private String preDefaultRouteName = null;
+    // The name the current server socket sent as SNI and verified; for an https vhost backend.
+    private String preServerName = null;
     // The proxy the current server socket goes through; null for a direct one.
     private InetSocketAddress preProxy = null;
     private volatile int serverReadTimeout;
@@ -134,6 +143,8 @@ public class PassRequestExecutor implements Stopable {
 
     // How long the body of a request answered without it is read: per pause, and in all.
     private static final int DROP_BODY_IDLE_MS = 2000;
+    // How long the response thread may take to answer a request that could not be sent.
+    private static final long FAILED_SEND_ANSWER_MS = 2000;
     private static final long DROP_BODY_MAX_MS = 10_000;
     private volatile boolean upstreamEnded = false;
 
@@ -247,11 +258,29 @@ public class PassRequestExecutor implements Stopable {
     void startWebSocket() throws SocketException {
         Socket client = this.clientSocket;
         Socket server = this.serverSocket;
-        if (client != null) client.setSoTimeout(WEBSOCKET_IDLE_TIMEOUT_MS);
-        if (server != null) server.setSoTimeout(WEBSOCKET_IDLE_TIMEOUT_MS);
+        HttpStreamReader fromClient = this.clientIn;
+        HttpStreamReader fromServer = this.serverIn;
+        if (client != null && server != null && fromClient != null && fromServer != null) {
+            int timeout = webSocketIdleTimeoutMs;
+            client.setSoTimeout(timeout);
+            server.setSoTimeout(timeout);
+            // One direction may be silent for as long as the other is not.
+            fromClient.setOnTimeout(() -> webSocketGoesOn(client, timeout, fromClient, fromServer));
+            fromServer.setOnTimeout(() -> webSocketGoesOn(server, timeout, fromClient, fromServer));
+        }
         this.upgraded = true;
         responseEnded();
         LockSupport.unpark(this.thisThread);
+    }
+
+    /** After a read of {@code socket} timed out: whether the other direction was active meanwhile. */
+    private static boolean webSocketGoesOn(Socket socket, int timeout, HttpStreamReader a, HttpStreamReader b) throws SocketException {
+        long now = System.nanoTime();
+        long idleMs = Math.min(now - a.getLastReadNanos(), now - b.getLastReadNanos()) / 1_000_000;
+        long left = timeout - idleMs;
+        if (left <= 20) return false; // a timer may fire a few ms early
+        socket.setSoTimeout((int) Math.min(left, timeout));
+        return true;
     }
 
     /**
@@ -497,6 +526,8 @@ public class PassRequestExecutor implements Stopable {
                 // changed by the rewrite rules below and shared with this proxy thread.
                 // Skipped entirely when no monitor tab is watching, same as the body relay classes.
                 reportRequest(httpRequest.getHttpStream());
+                // It is for this proxy only: a backend that sees it could act as this owner.
+                if (identifierHeaderName != null) requestHeaders.removeHeadersNamed(identifierHeaderName);
                 this.currentHost = httpRequest.getHost();
                 this.currentMethod = httpRequest.getMethod();
                 this.webSocketRequest = HttpStream.WEBSOCKET == httpRequest.getHttpStream();
@@ -531,6 +562,7 @@ public class PassRequestExecutor implements Stopable {
                         socketGeneration.incrementAndGet(); // first, so its response thread leaves the client alone
                         forceCloseServerSocket();
                     }
+                    Rewriting.askForBody(requestHeaders, httpRequest, clientOut);
                     if (Rewriting.mock(plan, httpRequest, clientIn, clientOut, this.ownerIdentifier, rid, this.monitored)) break;
                     if (!this.upstream.compareAndSet(Upstream.PREPARING, Upstream.IDLE)) {
                         // It ended meanwhile; the next request makes a new one.
@@ -541,7 +573,7 @@ public class PassRequestExecutor implements Stopable {
                     continue;
                 }
                 // Also before routing: a vhost's locations see the changed path.
-                httpRequest = Rewriting.url(plan, requestHeaders, httpRequest, clientIn, this.ownerIdentifier, rid, this.monitored);
+                httpRequest = Rewriting.url(plan, requestHeaders, httpRequest, clientIn, clientOut, this.ownerIdentifier, rid, this.monitored);
 
                 String vhostKey = HostNames.vhostKey(this.virtualHosts, httpRequest.getHost());
                 VirtualPath virtualPath;
@@ -567,6 +599,11 @@ public class PassRequestExecutor implements Stopable {
                     String name = HostNames.canonical(httpRequest.getHost());
                     targetChanged |= !name.equals(preDefaultRouteName);
                     preDefaultRouteName = name;
+                } else if ("https".equals(virtualPath.getTarget().getProtocol())) {
+                    // The same for two vhosts with one backend, which may tell its sites apart by SNI.
+                    String name = HostNames.serverName(httpRequest.getHost());
+                    targetChanged |= !Objects.equals(name, preServerName);
+                    preServerName = name;
                 }
                 // Nor between a direct connection and a proxy's.
                 InetSocketAddress proxy = defaultRoute != null ? defaultRoute.proxy() : proxyFor(rid, httpRequest.getHost(), virtualPath);
@@ -594,6 +631,10 @@ public class PassRequestExecutor implements Stopable {
                 // The response thread reads the plan for the response to this same request (set
                 // before the request goes upstream, so before any response to it can arrive).
                 this.rewritePlan = plan;
+                // While no response thread may write to the client: the current one has no request.
+                if (plan != null && plan.changesRequestBody() && !this.webSocketRequest) {
+                    Rewriting.askForBody(requestHeaders, httpRequest, clientOut);
+                }
                 setAwaitingResponse(true);
                 if (serverSocket == null || targetChanged
                         || !this.upstream.compareAndSet(Upstream.PREPARING, resendable ? Upstream.RESENDABLE : Upstream.IN_FLIGHT)) {
@@ -613,7 +654,8 @@ public class PassRequestExecutor implements Stopable {
                     }
                 } catch (IOException e) {
                     if (!replacesUpstream(true)) {
-                        lingerAfterFailedUpload(httpRequest, e);
+                        lingerAfterFailedUpload(httpRequest, e); // the answer comes meanwhile
+                        if (!httpRequest.hasBody() || this.webSocketRequest) awaitAnswerAfterFailedSend(e);
                         throw e;
                     }
                 }
@@ -659,7 +701,12 @@ public class PassRequestExecutor implements Stopable {
                     if (this.upstream.get() == Upstream.TO_REPLACE) {
                         logger.debug("{}, the kept upstream connection had ended; sending the request again on a new one", rid);
                         connect(rid, httpRequest, virtualPath, defaultRoute, proxy);
-                        serverOut.writeHeaders(requestHeaders); // as the rules left them
+                        try {
+                            serverOut.writeHeaders(requestHeaders); // as the rules left them
+                        } catch (IOException e) {
+                            awaitAnswerAfterFailedSend(e);
+                            throw e;
+                        }
                     } else {
                         LockSupport.park();
                     }
@@ -857,6 +904,19 @@ public class PassRequestExecutor implements Stopable {
             } while (clientIn.read(buffer) != -1 && System.nanoTime() - deadline < 0);
         } catch (IOException | RuntimeException e) {
             logger.debug("{}, rest of the request body not read: {}", rid, e.getMessage());
+        }
+    }
+
+    /**
+     * For a request that could not be sent to the upstream: lets the response thread, which meets the
+     * same broken connection, write its answer before this thread closes the client's.
+     */
+    private void awaitAnswerAfterFailedSend(IOException failure) {
+        // Neither of these is the upstream's doing, so the response thread has nothing to tell.
+        if (failure instanceof RewriteFailedException || failure instanceof SocketTimeoutException) return;
+        long deadline = System.nanoTime() + FAILED_SEND_ANSWER_MS * 1_000_000;
+        for (long left; this.awaitingResponse && !this.stop && (left = deadline - System.nanoTime()) > 0; ) {
+            LockSupport.parkNanos(left);
         }
     }
 

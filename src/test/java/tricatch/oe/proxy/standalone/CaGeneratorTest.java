@@ -66,4 +66,13 @@ class CaGeneratorTest {
         assertThat(Files.exists(outDir)).isTrue();
         assertThat(result.certPath()).exists();
     }
+
+    @Test
+    void theKey_isReadableByItsOwnerOnly(@TempDir Path dir) throws Exception {
+        org.junit.jupiter.api.Assumptions.assumeTrue(Files.getFileStore(dir).supportsFileAttributeView("posix"));
+        new CaGenerator().generate(dir, "Test CA", false);
+        new CaGenerator().generate(dir, "Test CA", true);
+        assertThat(java.nio.file.attribute.PosixFilePermissions.toString(Files.getPosixFilePermissions(dir.resolve("ca.pfx"))))
+                .isEqualTo("rw-------");
+    }
 }

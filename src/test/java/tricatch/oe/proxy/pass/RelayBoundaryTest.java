@@ -369,7 +369,10 @@ class RelayBoundaryTest {
         Backend slowSecond = (in, out, socket) -> {
             for (int i = 0; !head(in).isEmpty(); i++) {
                 if (i > 0) Thread.sleep(1200);
-                reply(out, "ok");
+                // In one piece, so that the proxy has read a whole response at once before it waits.
+                String body = i > 0 ? "answer" : "earlier";
+                out.write(("HTTP/1.1 200 OK\r\nContent-Length: " + body.length() + "\r\n\r\n" + body).getBytes());
+                out.flush();
             }
         };
         for (String scheme : List.of("http", "https")) {
@@ -377,7 +380,8 @@ class RelayBoundaryTest {
             try (Client client = proxy.client(HOST)) {
                 assertThat(client.get(HOST, "/").status()).contains(" 200 ");
                 Thread.sleep(1300); // idle for less than the timeout; idle + processing is more
-                assertThat(client.get(HOST, "/").status()).as(scheme).contains(" 200 ");
+                assertThat(client.get(HOST, "/")).as(scheme)
+                        .isEqualTo(new Response("HTTP/1.1 200 OK", "HTTP/1.1 200 OK\r\nContent-Length: 6\r\n\r\n", "answer"));
             }
         }
     }
@@ -517,6 +521,92 @@ class RelayBoundaryTest {
             assertThat(client.get(HOST, "/next").body()).isEqualTo("upstream");
         } finally {
             ReverseProxyServer.setRewriteRules(null);
+        }
+    }
+
+    // ── One direction of a WebSocket ───────────────────────────
+
+    @Test
+    void aWebSocketThatOnlyTheBackendUses_staysOpen_untilBothAreSilent() throws Exception {
+        PassRequestExecutor.setWebSocketIdleTimeoutMs(600);
+        try {
+            vhost("http", proxy.http((in, out, socket) -> {
+                head(in);
+                out.write(SWITCHING.getBytes());
+                out.flush();
+                for (int i = 0; i < 10; i++) {
+                    Thread.sleep(200);
+                    out.write(new byte[]{(byte) 0x81, 1, (byte) ('0' + i)});
+                    out.flush();
+                }
+                in.read(); // silent from here on
+            }), "/**");
+
+            try (Client client = proxy.client(HOST)) {
+                assertThat(status(client, request("GET /ws", UPGRADE))).contains(" 101 ");
+                for (int i = 0; i < 10; i++) {
+                    assertThat(client.in.readNBytes(3)).containsExactly(0x81, 1, '0' + i);
+                }
+                long from = System.nanoTime();
+                assertThat(client.in.read()).isEqualTo(-1);
+                assertThat((System.nanoTime() - from) / 1_000_000).isBetween(400L, 2500L);
+            }
+        } finally {
+            PassRequestExecutor.setWebSocketIdleTimeoutMs(PassRequestExecutor.WEBSOCKET_IDLE_TIMEOUT_MS);
+        }
+    }
+
+    // ── What a backend gets to see ─────────────────────────────
+
+    @Test
+    void twoVhostsWithOneHttpsBackend_eachGetTheirOwnName() throws Exception {
+        int port = proxy.https(trustedCa, (in, out, socket) -> {
+            var session = (javax.net.ssl.ExtendedSSLSession) ((SSLSocket) socket).getSession();
+            String name = ((javax.net.ssl.SNIHostName) session.getRequestedServerNames().get(0)).getAsciiName();
+            while (!head(in).isEmpty()) reply(out, name);
+        });
+        route("""
+                virtual:
+                  - domain: a.example.test
+                    location: [ { host: "https://127.0.0.1:%1$d", path: [ /** ] } ]
+                  - domain: b.example.test
+                    location: [ { host: "https://127.0.0.1:%1$d", path: [ /** ] } ]
+                """.formatted(port));
+        try (Client client = proxy.client("a.example.test")) {
+            assertThat(client.get("a.example.test", "/").body()).isEqualTo("a.example.test");
+            assertThat(client.get("b.example.test", "/").body()).isEqualTo("b.example.test");
+            assertThat(client.get("a.example.test", "/").body()).isEqualTo("a.example.test");
+        }
+    }
+
+    @Test
+    void theIdentifierHeader_isNotSentOn() throws Exception {
+        ReverseProxyServer.setIdentifierHeaderName("X-Test-Owner");
+        try {
+            vhost("http", proxy.http(recording()), "/**");
+            try (Client client = proxy.client(HOST)) {
+                client.send(request("GET /", "x-test-owner: " + OWNER + "\r\nX-Other: 1\r\n"));
+                assertThat(client.read().status()).contains(" 200 ");
+            }
+            assertThat(received.get(0)).contains("X-Other: 1").doesNotContainIgnoringCase("x-test-owner");
+        } finally {
+            ReverseProxyServer.setIdentifierHeaderName(null);
+        }
+    }
+
+    @Test
+    void aRequestWithoutBodyThatCannotBeSentToItsEnd_isAlways502() throws Exception {
+        vhost("http", proxy.http((in, out, socket) -> {
+            in.read();
+            Thread.sleep(20); // the proxy is still sending the headers, more than the buffers take
+            socket.setSoLinger(true, 0);
+        }), "/**");
+        String headers = ("X-Long: " + "x".repeat(60_000) + "\r\n").repeat(4);
+        for (int i = 0; i < 20; i++) {
+            try (Client client = proxy.client(HOST)) {
+                client.send(request("DELETE /", headers));
+                assertThat(client.read().status()).as("attempt " + i).contains(" 502 ");
+            }
         }
     }
 }

@@ -16,6 +16,8 @@ import java.net.Socket;
 import java.security.Principal;
 import java.security.PrivateKey;
 import java.security.cert.X509Certificate;
+import java.time.Duration;
+import java.time.InstantSource;
 import java.util.Map;
 import java.util.Queue;
 import java.util.concurrent.ConcurrentHashMap;
@@ -31,7 +33,11 @@ public class MultiDomainCertKeyManager extends X509ExtendedKeyManager {
     // oldest entries once over the cap; see MAX_CACHED_CERTIFICATES.
     private static final int MAX_CACHED_CERTIFICATES = 1000;
 
-    // ConcurrentHashMap.computeIfAbsent() locks only the bucket for the domain being generated,
+    // A certificate this close to its end is replaced by a new one. A resumed TLS session shows the
+    // client no certificate, and lasts a day at most.
+    private static final Duration RENEW_BEFORE = Duration.ofDays(2);
+
+    // ConcurrentHashMap.compute() locks only the bucket for the domain being generated,
     // so a handshake for an already-cached domain never blocks behind another domain's (CPU-bound
     // RSA keygen + signing) generation — unlike a single manager-wide lock, which would serialize
     // every concurrent handshake behind whichever one happens to be generating a cert.
@@ -39,14 +45,20 @@ public class MultiDomainCertKeyManager extends X509ExtendedKeyManager {
     // to cache - see chooseServerAlias.
     private final Map<String, CertificateKeyPair> certificates = new ConcurrentHashMap<>();
     // Insertion order for the (best-effort, approximately-FIFO) eviction below. Appended to only
-    // from inside the computeIfAbsent mapping function, so it grows exactly once per distinct
+    // from inside the compute mapping function, so it grows exactly once per distinct
     // domain — repeated lookups of an already-cached domain never touch it.
     private final Queue<String> insertionOrder = new ConcurrentLinkedQueue<>();
 
     private final X509Certificate rootCertificate;
     private final PrivateKey rootPrivateKey;
+    private final InstantSource clock;
 
     public MultiDomainCertKeyManager(X509Certificate rootCertificate, PrivateKey rootPrivateKey){
+        this(rootCertificate, rootPrivateKey, InstantSource.system());
+    }
+
+    MultiDomainCertKeyManager(X509Certificate rootCertificate, PrivateKey rootPrivateKey, InstantSource clock){
+        this.clock = clock;
         this.rootCertificate = rootCertificate;
         this.rootPrivateKey = rootPrivateKey;
     }
@@ -81,17 +93,25 @@ public class MultiDomainCertKeyManager extends X509ExtendedKeyManager {
         }
 
         try {
-            certificates.computeIfAbsent(domain, d -> {
-                CertificateKeyPair pair = generateCertificate(d);
-                insertionOrder.add(d);
-                return pair;
-            });
+            CertificateKeyPair cached = certificates.get(domain);
+            if (cached == null || isExpiring(cached)) {
+                certificates.compute(domain, (d, current) -> {
+                    if (current != null && !isExpiring(current)) return current; // another handshake's
+                    CertificateKeyPair pair = generateCertificate(d);
+                    if (current == null) insertionOrder.add(d);
+                    return pair;
+                });
+            }
             evictOldestIfOverCapacity();
             return domain;
         } catch (GenerationFailedException e) {
             logger.error("errorGenCert-" + e.getCause().getMessage(), e.getCause());
             return null;
         }
+    }
+
+    private boolean isExpiring(CertificateKeyPair pair) {
+        return !clock.instant().plus(RENEW_BEFORE).isBefore(pair.getCertificate().getNotAfter().toInstant());
     }
 
     private void evictOldestIfOverCapacity() {

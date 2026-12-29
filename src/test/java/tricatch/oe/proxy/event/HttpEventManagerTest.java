@@ -294,4 +294,24 @@ class HttpEventManagerTest {
             public void process(HttpEvent event) { }
         };
     }
+
+    @Test
+    void removingAnEarlierConsumer_leavesTheOneThatTookItsChannelOver() {
+        HttpEventManager manager = HttpEventManager.getInstance();
+        String clientId = "test-client-" + UUID.randomUUID();
+        class Tab implements HttpEventConsumer {
+            public String getClientId() { return clientId; }
+            public String getChannelId() { return "tab"; }
+            public void process(HttpEvent event) { }
+        }
+        HttpEventConsumer earlier = new Tab();
+        HttpEventConsumer later = new Tab();
+        manager.addEventConsumer(earlier);
+        manager.addEventConsumer(later);
+
+        manager.removeEventConsumer(earlier);
+        assertThat(manager.hasSubscriber(clientId)).isTrue();
+        manager.removeEventConsumer(later);
+        assertThat(manager.hasSubscriber(clientId)).isFalse();
+    }
 }
