@@ -128,6 +128,26 @@ vhost와 기본 경로에 공통으로 적용됩니다.
 | 읽기 타임아웃 | 응답 시작은 요청을 마지막으로 보낸 시점부터 셈. 연결이 유휴였던 시간과 업로드가 진행 중인 시간은 포함하지 않음 |
 | 유휴 연결 | 업스트림이 닫으면 클라이언트 연결도 응답 없이 닫음 |
 
+## 다른 프록시를 거쳐 접속하기 (`UpstreamProxyResolver`)
+
+업스트림에 직접 접속하지 않고 다른 HTTP 프록시(사내 프록시 등)를 거치게 합니다. 등록하지 않으면 모두 직접
+접속합니다.
+
+```java
+var company = InetSocketAddress.createUnresolved("proxy.company.com", 8080);
+ReverseProxyServer.setInternalOnlyUpstream(false);
+ReverseProxyServer.setUpstreamProxyResolver((host, port) ->      // vhost의 백엔드. null이면 직접 접속
+        host.endsWith(".company.com") ? null : company);
+new DefaultRoute("example.com", 443, 300_000, company);         // 기본 경로는 네 번째 값으로 지정
+```
+
+- http 백엔드도 `CONNECT host:port` 터널로 접속합니다. 요청의 `Host`가 그대로 전달되지만, 443 외의 포트에 `CONNECT`를
+  허용하지 않는 프록시에서는 502가 됩니다. 프록시 인증(407)은 지원하지 않습니다.
+- 백엔드의 이름은 여기서 찾지 않고 프록시에 그대로 보냅니다. 주소를 알 수 없으므로 인증서를 항상 검증하고
+  (`setTrustInternalCertEnabled`는 적용되지 않음), `setInternalOnlyUpstream(true)`(기본값)이면 접속하지 않고 502로 답합니다.
+- 프록시에 접속할 수 없거나 프록시가 거절하면 이유를 담은 502로 답하며, 직접 접속으로 바꾸지 않습니다.
+- 요청마다 묻고, 답이 바뀌면 유지 중이던 업스트림 연결을 새로 엽니다. 콜백은 이름 조회 없이 빨리 끝나야 합니다.
+
 ## 요청·응답 바꾸기 (`RewriteRules`, 0.4.0부터)
 
 중계하는 요청과 응답을 규칙대로 바꿉니다. vhost와 기본 경로(`DefaultRouteResolver`)로 가는 요청 모두에

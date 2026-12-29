@@ -5,8 +5,12 @@ import org.slf4j.LoggerFactory;
 
 import javax.net.ssl.*;
 import java.io.IOException;
+import java.io.InputStream;
+import java.io.OutputStream;
 import java.net.InetSocketAddress;
 import java.net.Socket;
+import java.net.SocketTimeoutException;
+import java.nio.charset.StandardCharsets;
 import java.security.KeyStore;
 import java.security.SecureRandom;
 import java.security.cert.CertificateException;
@@ -25,20 +29,82 @@ public class SocketUtils {
     // before connecting, and the connection is then made to that very address, so a name that
     // later resolves elsewhere (DNS rebinding) cannot slip past the check.
     public static Socket createHttp(String host, int port, int connectTimeout, int readTimeout, boolean internalOnly) throws IOException {
+        return createHttp(host, port, connectTimeout, readTimeout, internalOnly, null);
+    }
 
-        InetSocketAddress endpoint = new InetSocketAddress(host, port);
+    /** As above, through a tunnel of the HTTP proxy {@code proxy} when that is not null. */
+    public static Socket createHttp(String host, int port, int connectTimeout, int readTimeout, boolean internalOnly, InetSocketAddress proxy) throws IOException {
+        return connect(host, port, connectTimeout, readTimeout, internalOnly, proxy);
+    }
+
+    private static Socket connect(String host, int port, int connectTimeout, int readTimeout, boolean internalOnly, InetSocketAddress proxy) throws IOException {
+        // Behind a proxy the backend's address is not known here, so it cannot be checked.
+        if (proxy != null && internalOnly) {
+            throw new IOException("Backend " + host + " is behind a proxy, which is not possible while internal-network backends only is on");
+        }
+        // The proxy resolves the name: this network may not know it.
+        InetSocketAddress endpoint = proxy == null ? new InetSocketAddress(host, port)
+                : proxy.isUnresolved() ? new InetSocketAddress(proxy.getHostString(), proxy.getPort()) : proxy;
         requireInternalIfRestricted(endpoint, internalOnly);
 
         Socket socket = new Socket();
         try {
-            socket.setSoTimeout(readTimeout);
-            socket.connect(endpoint, connectTimeout);
+            if (proxy == null) {
+                socket.setSoTimeout(readTimeout);
+                socket.connect(endpoint, connectTimeout);
+            } else {
+                String name = "Proxy " + proxy.getHostString() + ":" + proxy.getPort();
+                try {
+                    if (endpoint.isUnresolved()) throw new IOException("unknown host");
+                    socket.connect(endpoint, connectTimeout);
+                } catch (IOException e) {
+                    throw new IOException(name + " cannot be reached: " + e.getMessage(), e);
+                }
+                openTunnel(socket, name, host, port, connectTimeout);
+                socket.setSoTimeout(readTimeout);
+            }
         } catch (IOException e) {
             closeQuietly(socket);
             throw e;
         }
-
         return socket;
+    }
+
+    /** The longest answer to a CONNECT that is read. */
+    private static final int MAX_CONNECT_ANSWER = 16 * 1024;
+
+    /** Asks the proxy {@code socket} is connected to for a tunnel; the socket is the backend's afterwards. */
+    private static void openTunnel(Socket socket, String proxyName, String host, int port, int timeout) throws IOException {
+        String target = (host.indexOf(':') >= 0 && !host.startsWith("[") ? "[" + host + "]" : host) + ":" + port;
+        OutputStream out = socket.getOutputStream();
+        out.write(("CONNECT " + target + " HTTP/1.1\r\nHost: " + target + "\r\n\r\n").getBytes(StandardCharsets.ISO_8859_1));
+        out.flush();
+
+        // Byte by byte: what follows the empty line is the backend's already.
+        InputStream in = socket.getInputStream();
+        StringBuilder head = new StringBuilder();
+        long deadline = System.nanoTime() + timeout * 1_000_000L;
+        while (head.indexOf("\r\n\r\n", Math.max(0, head.length() - 4)) < 0) {
+            if (timeout > 0) {
+                long left = (deadline - System.nanoTime()) / 1_000_000;
+                if (left <= 0) throw new SocketTimeoutException(proxyName + " did not answer in time");
+                socket.setSoTimeout((int) left);
+            }
+            int c;
+            try {
+                c = in.read();
+            } catch (SocketTimeoutException e) {
+                throw new SocketTimeoutException(proxyName + " did not answer in time");
+            }
+            if (c < 0) throw new IOException(proxyName + " closed the connection to " + target);
+            if (head.length() >= MAX_CONNECT_ANSWER) throw new IOException(proxyName + " sent no valid answer for " + target);
+            head.append((char) c);
+        }
+        String status = head.substring(0, head.indexOf("\r\n"));
+        if (!status.matches("HTTP/1\\.[01] 2[0-9][0-9]( .*)?")) {
+            throw new IOException(proxyName + " refused the connection to " + target + ": "
+                    + status.replaceAll("[^\\x20-\\x7e]", "?").substring(0, Math.min(status.length(), 200)));
+        }
     }
 
     public static Socket createHttps(String domain, String host, int port, int connectTimeout, int readTimeout) throws IOException {
@@ -56,17 +122,19 @@ public class SocketUtils {
     }
 
     public static Socket createHttps(String domain, String host, int port, int connectTimeout, int readTimeout, boolean trustInternal, boolean internalOnly) throws IOException {
+        return createHttps(domain, host, port, connectTimeout, readTimeout, trustInternal, internalOnly, null);
+    }
 
-        InetSocketAddress endpoint = new InetSocketAddress(host, port);
-        requireInternalIfRestricted(endpoint, internalOnly);
+    /**
+     * As above, through a tunnel of the HTTP proxy {@code proxy} when that is not null. The certificate
+     * is then always verified: the socket's address is the proxy's, which says nothing about the backend.
+     */
+    public static Socket createHttps(String domain, String host, int port, int connectTimeout, int readTimeout, boolean trustInternal, boolean internalOnly, InetSocketAddress proxy) throws IOException {
 
-        Socket tcpSocket = new Socket();
+        Socket tcpSocket = connect(host, port, connectTimeout, readTimeout, internalOnly, proxy);
         Socket socket = null;
         try {
-            tcpSocket.setSoTimeout(readTimeout);
-            tcpSocket.connect(endpoint, connectTimeout);
-
-            boolean skipVerification = trustInternal && isPrivateNetworkAddress(tcpSocket.getInetAddress());
+            boolean skipVerification = proxy == null && trustInternal && isPrivateNetworkAddress(tcpSocket.getInetAddress());
             if (skipVerification && logger.isDebugEnabled()) {
                 logger.debug("Upstream certificate validation skipped for internal-network backend {}:{} ({})", host, port, domain);
             }
@@ -86,7 +154,7 @@ public class SocketUtils {
             // autoClose=true: callers only hold the SSLSocket, so closing it must close tcpSocket too.
             // Without it close() leaves the TCP connection open and keeps draining it until the peer
             // answers close_notify, which a streaming backend may never do.
-            socket = sc.getSocketFactory().createSocket(tcpSocket, domain, endpoint.getPort(), true);
+            socket = sc.getSocketFactory().createSocket(tcpSocket, domain, port, true);
 
             ((SSLSocket) socket).startHandshake();
 

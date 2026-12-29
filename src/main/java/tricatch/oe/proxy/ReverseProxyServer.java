@@ -15,6 +15,7 @@ import tricatch.oe.proxy.exception.ConfigException;
 import tricatch.oe.proxy.exception.NotFoundProxyVirtualHostsException;
 import tricatch.oe.proxy.server.VirtualHosts;
 import tricatch.oe.proxy.spi.DefaultRouteResolver;
+import tricatch.oe.proxy.spi.UpstreamProxyResolver;
 import tricatch.oe.proxy.spi.ErrorPageRenderer;
 import tricatch.oe.proxy.spi.IdentifierCodec;
 import tricatch.oe.proxy.spi.PlainIdentifierCodec;
@@ -186,6 +187,19 @@ public class ReverseProxyServer {
      */
     public static void setDefaultRouteResolver(DefaultRouteResolver resolver) {
         defaultRouteResolver = resolver;
+    }
+
+    // Which virtual host backends are reached through another HTTP proxy. Null (the default): none.
+    private static volatile UpstreamProxyResolver upstreamProxyResolver = null;
+
+    /** The registered upstream-proxy SPI, or null when there is none (the default). */
+    public static UpstreamProxyResolver getUpstreamProxyResolver() {
+        return upstreamProxyResolver;
+    }
+
+    /** Registers the SPI that sends virtual host backends through another HTTP proxy; null removes it. */
+    public static void setUpstreamProxyResolver(UpstreamProxyResolver resolver) {
+        upstreamProxyResolver = resolver;
     }
 
     // Changes made to relayed requests and responses (see RewriteRules). NONE (the default) relays

@@ -24,6 +24,7 @@ import tricatch.oe.proxy.exception.MisdirectedRequestException;
 import tricatch.oe.proxy.exception.NotFoundVhostException;
 import tricatch.oe.proxy.spi.ClientHints;
 import tricatch.oe.proxy.spi.DefaultRoute;
+import tricatch.oe.proxy.spi.UpstreamProxyResolver;
 import tricatch.oe.proxy.util.HtmlUtil;
 import tricatch.oe.proxy.util.SelfLoopOwnerRegistry;
 import tricatch.oe.proxy.util.SocketUtils;
@@ -66,6 +67,8 @@ public class PassRequestExecutor implements Stopable {
     // The default route the current server socket was opened for; null for a vhost's socket.
     private DefaultRoute preDefaultRoute = null;
     private String preDefaultRouteName = null;
+    // The proxy the current server socket goes through; null for a direct one.
+    private InetSocketAddress preProxy = null;
     private volatile int serverReadTimeout;
 
     // clientOut is handed to a spawned PassResponseExecutor as well, and a target change can
@@ -462,6 +465,10 @@ public class PassRequestExecutor implements Stopable {
                     targetChanged |= !name.equals(preDefaultRouteName);
                     preDefaultRouteName = name;
                 }
+                // Nor between a direct connection and a proxy's.
+                InetSocketAddress proxy = defaultRoute != null ? defaultRoute.proxy() : proxyFor(rid, httpRequest.getHost(), virtualPath);
+                targetChanged |= !Objects.equals(preProxy, proxy);
+                preProxy = proxy;
                 preVirtualPath = virtualPath;
                 preDefaultRoute = defaultRoute;
 
@@ -491,7 +498,7 @@ public class PassRequestExecutor implements Stopable {
                         serverSocket = createDefaultRouteSocket(rid, httpRequest, virtualPath, defaultRoute);
                     } else {
                         this.serverReadTimeout = this.readTimeout;
-                        serverSocket = createServerSocket(rid, httpRequest.getHost(), virtualPath);
+                        serverSocket = createServerSocket(rid, httpRequest.getHost(), virtualPath, proxy);
                     }
                     // Before the response thread starts: whatever it meets from here on answers this request.
                     setAwaitingResponse(true);
@@ -731,9 +738,36 @@ public class PassRequestExecutor implements Stopable {
         return virtualPath;
     }
 
+    /** The proxy the application wants a virtual host's backend reached through, or null for none. */
+    private static InetSocketAddress proxyFor(String rid, String vhost, VirtualPath virtualPath) throws BadGatewayException {
+        UpstreamProxyResolver resolver = ReverseProxyServer.getUpstreamProxyResolver();
+        if (resolver == null) return null;
+        URL target = virtualPath.getTarget();
+        try {
+            return resolver.resolve(target.getHost(), portOf(target));
+        } catch (RuntimeException e) {
+            // Not connected to directly instead: the application may have wanted to prevent just that.
+            throw new BadGatewayException(rid, vhost, target, virtualPath.getPath(), new IOException("UpstreamProxyResolver failed: " + e, e));
+        }
+    }
+
+    private static int portOf(URL target) {
+        return target.getPort() > 0 ? target.getPort() : "https".equals(target.getProtocol()) ? 443 : 80;
+    }
+
     private Socket createDefaultRouteSocket(String rid, HttpRequest request, VirtualPath virtualPath, DefaultRoute route) throws IOException, BadGatewayException {
 
         String name = HostNames.canonical(request.getHost());
+        if (route.proxy() != null) {
+            try {
+                Socket socket = SocketUtils.createHttps(name, route.connectHost(), route.port(),
+                        this.connectTimeout, this.readTimeout, false, ReverseProxyServer.isInternalOnlyUpstream(), route.proxy());
+                socket.setSoTimeout(this.serverReadTimeout);
+                return socket;
+            } catch (IOException e) {
+                throw new BadGatewayException(rid, request.getHost(), virtualPath.getTarget(), virtualPath.getPath(), e);
+            }
+        }
         InetSocketAddress destination = new InetSocketAddress(route.connectHost(), route.port());
         if (DefaultRouting.isThisProxy(destination)) {
             throw new NotFoundVhostException(request.getHost(), request.getPath(), "Default route leads back to this proxy - " + request.getHost());
@@ -751,7 +785,7 @@ public class PassRequestExecutor implements Stopable {
         }
     }
 
-    private Socket createServerSocket(String rid, String vhost, VirtualPath virtualPath) throws BadGatewayException {
+    private Socket createServerSocket(String rid, String vhost, VirtualPath virtualPath, InetSocketAddress proxy) throws BadGatewayException {
 
         if( logger.isDebugEnabled() ){
             logger.debug( "{}, {}, Create socket, vhost={}, uri={}"
@@ -766,7 +800,7 @@ public class PassRequestExecutor implements Stopable {
 
         try {
             if( "https".equals(target.getProtocol()) ){
-                int port = target.getPort() <= 0 ? 443 : target.getPort();
+                int port = portOf(target);
                 if( logger.isDebugEnabled() ){
                     logger.debug("{}, {}, Create HTTPS {}:{} / {}"
                             , rid
@@ -776,9 +810,9 @@ public class PassRequestExecutor implements Stopable {
                             , vhost
                     );
                 }
-                return SocketUtils.createHttps(HostNames.serverName(vhost), target.getHost(), port, this.connectTimeout, this.readTimeout, ReverseProxyServer.isTrustInternalCertEnabled(), ReverseProxyServer.isInternalOnlyUpstream());
+                return SocketUtils.createHttps(HostNames.serverName(vhost), target.getHost(), port, this.connectTimeout, this.readTimeout, ReverseProxyServer.isTrustInternalCertEnabled(), ReverseProxyServer.isInternalOnlyUpstream(), proxy);
             } else {
-                int port = target.getPort() <= 0 ? 80 : target.getPort();
+                int port = portOf(target);
                 if( logger.isDebugEnabled() ) logger.debug("{}, {}, Create HTTP {}:{} / {}"
                         , rid
                         , HttpStream.Flow.REQ
@@ -786,7 +820,7 @@ public class PassRequestExecutor implements Stopable {
                         , port
                         , vhost
                 );
-                return SocketUtils.createHttp(target.getHost(), port, this.connectTimeout, this.readTimeout, ReverseProxyServer.isInternalOnlyUpstream());
+                return SocketUtils.createHttp(target.getHost(), port, this.connectTimeout, this.readTimeout, ReverseProxyServer.isInternalOnlyUpstream(), proxy);
             }
         } catch (IOException e) {
             throw new BadGatewayException(rid, vhost, target, virtualPath.getPath(), e);

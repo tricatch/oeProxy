@@ -202,6 +202,28 @@ final class RelayFixture implements AutoCloseable {
         out.flush();
     }
 
+    /** An HTTP proxy: notes each CONNECT target in {@code asked} and joins every tunnel to {@code port}. */
+    static Backend tunnelsTo(int port, List<String> asked) {
+        return (in, out, socket) -> {
+            asked.add(head(in).split(" ")[1]);
+            try (Socket to = new Socket(InetAddress.getByName("127.0.0.1"), port)) {
+                out.write("HTTP/1.1 200 Connection established\r\nVia: test\r\n\r\n".getBytes(StandardCharsets.ISO_8859_1));
+                out.flush();
+                Thread back = Thread.ofVirtual().start(() -> {
+                    try {
+                        to.getInputStream().transferTo(out);
+                        socket.close();
+                    } catch (IOException ignored) {
+                        // either side closed
+                    }
+                });
+                in.transferTo(to.getOutputStream());
+                to.shutdownOutput();
+                back.join();
+            }
+        };
+    }
+
     /** Answers every request of a keep-alive connection with the same body. */
     static Backend always(String body) {
         return (in, out, socket) -> {

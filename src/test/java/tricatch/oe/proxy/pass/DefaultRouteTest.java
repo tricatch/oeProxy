@@ -16,14 +16,18 @@ import javax.net.ssl.SSLSocket;
 import java.io.OutputStream;
 import java.net.Inet4Address;
 import java.net.InetAddress;
+import java.net.InetSocketAddress;
 import java.net.NetworkInterface;
 import java.net.Socket;
+import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.security.KeyStore;
 import java.util.Collections;
 import java.util.List;
+import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicReference;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
@@ -98,7 +102,98 @@ class DefaultRouteTest {
         ReverseProxyServer.setDefaultRouteResolver(null);
         ReverseProxyServer.setVirtualHostsLoader(null);
         ReverseProxyServer.setTrustInternalCertEnabled(true);
+        ReverseProxyServer.setUpstreamProxyResolver(null);
+        ReverseProxyServer.setInternalOnlyUpstream(true);
         ReverseProxyServer.clearVirtualHosts(OWNER);
+    }
+
+    private static InetSocketAddress at(int port) {
+        return InetSocketAddress.createUnresolved("127.0.0.1", port);
+    }
+
+    @Test
+    void aRouteThroughAProxy_sendsItTheName_andStillVerifiesTheCertificate() throws Exception {
+        ReverseProxyServer.setInternalOnlyUpstream(false);
+        List<String> asked = new CopyOnWriteArrayList<>();
+        int good = proxy.http(tunnelsTo(trusted, asked));
+        // The name exists nowhere: only the proxy has to know it.
+        resolveTo(new DefaultRoute("nowhere.invalid", 443, 0, at(good)));
+        assertThat(get(HOST, HOST).body()).isEqualTo("origin");
+        assertThat(asked).containsExactly("nowhere.invalid:443");
+
+        resolveTo(new DefaultRoute("nowhere.invalid", 443, 0, at(proxy.http(tunnelsTo(untrusted, asked)))));
+        assertThat(get(HOST, HOST).status()).contains(" 502 ");
+    }
+
+    @Test
+    void aVhostBehindAProxy_isTunnelledToWithItsOwnHost_andNeverTrustedForTheProxysAddress() throws Exception {
+        ReverseProxyServer.setInternalOnlyUpstream(false);
+        List<String> asked = new CopyOnWriteArrayList<>();
+        int backend = proxy.http((in, out, socket) -> {
+            for (String head; !(head = head(in)).isEmpty(); ) reply(out, head.contains("Host: dev.example.test\r\n") ? "own host" : head);
+        });
+        int through = proxy.http(tunnelsTo(backend, asked));
+        ReverseProxyServer.setUpstreamProxyResolver((host, port) -> host.equals("backend.invalid") ? at(through) : null);
+        route(vhost("dev.example.test", "http://backend.invalid", "/**"));
+        try (Client client = proxy.client("dev.example.test")) {
+            assertThat(client.get("dev.example.test", "/").body()).isEqualTo("own host");
+            assertThat(client.get("dev.example.test", "/2").body()).isEqualTo("own host");
+        }
+        assertThat(asked).as("one tunnel for the kept connection").containsExactly("backend.invalid:80");
+
+        // The proxy is on a private address, the backend behind it is not known to be.
+        int toUntrusted = proxy.http(tunnelsTo(untrusted, asked));
+        ReverseProxyServer.setUpstreamProxyResolver((host, port) -> at(toUntrusted));
+        route(vhost("dev.example.test", "https://backend.invalid", "/**"));
+        assertThat(get("dev.example.test", "dev.example.test").status()).contains(" 502 ");
+    }
+
+    @Test
+    void aChangedProxy_movesAKeptConnection() throws Exception {
+        ReverseProxyServer.setInternalOnlyUpstream(false);
+        List<String> asked = new CopyOnWriteArrayList<>();
+        int backend = proxy.http(always("same"));
+        int through = proxy.http(tunnelsTo(backend, asked));
+        AtomicReference<InetSocketAddress> now = new AtomicReference<>();
+        ReverseProxyServer.setUpstreamProxyResolver((host, port) -> now.get());
+        route(vhost("dev.example.test", "http://127.0.0.1:" + backend, "/**"));
+        try (Client client = proxy.client("dev.example.test")) {
+            assertThat(client.get("dev.example.test", "/").body()).isEqualTo("same");
+            assertThat(asked).isEmpty();
+            now.set(at(through));
+            assertThat(client.get("dev.example.test", "/").body()).isEqualTo("same");
+            assertThat(asked).containsExactly("127.0.0.1:" + backend);
+        }
+    }
+
+    @Test
+    void aProxyThatRefuses_isA502WithItsAnswer_andNothingIsConnectedToDirectly() throws Exception {
+        ReverseProxyServer.setInternalOnlyUpstream(false);
+        int refusing = proxy.http((in, out, socket) -> {
+            head(in);
+            out.write("HTTP/1.1 407 Proxy Authentication Required\r\nContent-Length: 0\r\n\r\n".getBytes(StandardCharsets.ISO_8859_1));
+            out.flush();
+        });
+        resolveTo(new DefaultRoute("127.0.0.1", trusted, 0, at(refusing)));
+        Response r = get(HOST, HOST);
+        assertThat(r.status()).contains(" 502 ");
+        assertThat(r.body()).contains("407 Proxy Authentication Required");
+
+        resolveTo(new DefaultRoute("127.0.0.1", trusted, 0, at(proxy.http((in, out, socket) -> { }))));
+        assertThat(get(HOST, HOST).status()).contains(" 502 ");
+
+        ReverseProxyServer.setUpstreamProxyResolver((host, port) -> { throw new IllegalStateException("broken"); });
+        route(vhost("dev.example.test", "http://127.0.0.1:" + proxy.http(always("direct")), "/**"));
+        assertThat(get("dev.example.test", "dev.example.test").status()).contains(" 502 ");
+    }
+
+    @Test
+    void withInternalBackendsOnly_noProxyIsUsed() throws Exception {
+        ReverseProxyServer.setInternalOnlyUpstream(true);
+        List<String> asked = new CopyOnWriteArrayList<>();
+        resolveTo(new DefaultRoute("127.0.0.1", trusted, 0, at(proxy.http(tunnelsTo(trusted, asked)))));
+        assertThat(get(HOST, HOST).status()).contains(" 502 ");
+        assertThat(asked).isEmpty();
     }
 
     private void resolveTo(int port) {
