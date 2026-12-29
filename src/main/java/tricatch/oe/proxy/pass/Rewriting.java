@@ -79,14 +79,36 @@ final class Rewriting {
         return rules.plan(HostNames.serverName(request.getHost()), request.getMethod(), request.getPath());
     }
 
+    /** The URL with {@code plan}'s changes, or as it was with a note why. */
+    record Url(HttpRequest request, String note) {}
+
+    /**
+     * Changes the request's path and query as {@code plan} says, in {@code headers}' request line and
+     * in the returned request, which is the one to route. A target that is not a path ({@code *}) stays.
+     */
+    static Url url(RewritePlan plan, HeaderLines headers, HttpRequest request) {
+        String from = request.getPath();
+        if (plan == null || !plan.changesUrl() || !from.startsWith("/")) return new Url(request, null);
+        String to;
+        try {
+            to = plan.applyUrl(from);
+        } catch (RuntimeException e) {
+            return new Url(request, RewriteRules.N_URL_FAILED);
+        }
+        if (to.equals(from)) return new Url(request, null);
+        if (!to.startsWith("/")) return new Url(request, RewriteRules.N_URL_FAILED);
+        headers.set(0, new ByteBuffer((request.getMethod() + " " + to + " " + request.getVersion()).getBytes(StandardCharsets.US_ASCII)));
+        return new Url(request.withPath(to), null);
+    }
+
     /**
      * Changes the request headers as {@code plan} says, for a request whose body is relayed as it
-     * is (a WebSocket upgrade). {@link #request} does the rest.
+     * is (a WebSocket upgrade). {@link #request} does the rest. {@code note} is {@link #url}'s.
      */
-    static void applyToRequest(RewritePlan plan, HeaderLines headers, String owner, String rid, boolean monitored) {
+    static void applyToRequest(RewritePlan plan, HeaderLines headers, String note, String owner, String rid, boolean monitored) {
         if (plan == null || !plan.changesRequest()) return;
         requestHeaders(plan, headers);
-        if (monitored) rewriteEvent(owner, rid, HttpEventType.REQ_REWRITE, headers, plan, null);
+        if (monitored) rewriteEvent(owner, rid, HttpEventType.REQ_REWRITE, headers, plan, note);
     }
 
     private static void requestHeaders(RewritePlan plan, HeaderLines headers) {
@@ -99,17 +121,17 @@ final class Rewriting {
 
     /**
      * Sends the request headers and body upstream with {@code plan}'s changes, in place of writing
-     * {@code headers} and relaying the body as they are.
+     * {@code headers} and relaying the body as they are. {@code note} is {@link #url}'s.
      *
      * @return how the client connection continues
      */
     static HttpStream.Connection request(RewritePlan plan, HeaderLines headers, HttpRequest request,
                                          HttpStreamReader in, HttpStreamWriter out,
-                                         String owner, String rid, boolean monitored) throws IOException {
+                                         String note, String owner, String rid, boolean monitored) throws IOException {
         requestHeaders(plan, headers);
         Relay relay = sink -> RelayBody.relayRequestBody(owner, rid, HttpStream.Flow.REQ, request, in, sink, false);
         if (!plan.changesRequestBody()) {
-            if (monitored) rewriteEvent(owner, rid, HttpEventType.REQ_REWRITE, headers, plan, null);
+            if (monitored) rewriteEvent(owner, rid, HttpEventType.REQ_REWRITE, headers, plan, note);
             out.writeHeaders(headers);
             return RelayBody.relayRequestBody(owner, rid, HttpStream.Flow.REQ, request, in, out, monitored);
         }
@@ -117,6 +139,7 @@ final class Rewriting {
                 request.getContentLength(), plan.requestWhole(), plan.requestReplace(),
                 setsHeader(plan.requestHeaders(), "Content-Encoding"),
                 owner, rid, plan, monitored, HttpEventType.REQ_REWRITE, HttpEventType.REQ_BODY);
+        message.note = note; // one about the body takes its place
         // The body is read before the headers go out: a client waiting for "100 Continue" would
         // wait for nothing (curl gives up waiting after a second and sends it anyway).
         if (message.hasBody) headers.removeHeadersNamed("Expect");

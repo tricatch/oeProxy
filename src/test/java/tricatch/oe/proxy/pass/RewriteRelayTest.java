@@ -543,6 +543,51 @@ class RewriteRelayTest {
     }
 
     @Test
+    void theUrl_isChangedBeforeRouting_andTheMonitorSeesBoth() throws Exception {
+        int v1 = proxy.http((in, out, socket) -> {
+            for (String head; !(head = head(in)).isEmpty(); ) reply(out, "one " + head.lines().findFirst().orElse(""));
+        });
+        int v2 = proxy.http((in, out, socket) -> {
+            for (String head; !(head = head(in)).isEmpty(); ) reply(out, "two " + head.lines().findFirst().orElse(""));
+        });
+        route("""
+                virtual:
+                  - domain: %s
+                    location:
+                      - host: http://127.0.0.1:%d
+                        path: [ /v2/** ]
+                      - host: http://127.0.0.1:%d
+                        path: [ /** ]
+                """.formatted(HOST, v2, v1));
+        rules("""
+                - match: { host: HOST, path: /v1/** }
+                  request:
+                    url: { replace: [ { find: /v1/, with: /v2/ } ] }
+                    query: [ "debug=1", "--token" ]
+                - match: { host: HOST, path: /bad }
+                  request: { url: { replace: [ { find: "/bad", with: "$1", regex: true } ] } }
+                - match: { host: HOST, path: /slash }
+                  request: { url: { replace: [ { find: "/slash", with: "x" } ] } }
+                """);
+        List<HttpEvent> events = new CopyOnWriteArrayList<>();
+        HttpEventConsumer monitor = monitor(events);
+        HttpEventManager.getInstance().addEventConsumer(monitor);
+        try (Client client = proxy.client(HOST)) {
+            assertThat(client.get(HOST, "/v1/a?token=s&x=1").body()).isEqualTo("two GET /v2/a?x=1&debug=1 HTTP/1.1");
+            assertThat(client.get(HOST, "/bad").body()).isEqualTo("one GET /bad HTTP/1.1");
+            assertThat(client.get(HOST, "/slash").body()).isEqualTo("one GET /slash HTTP/1.1");
+            assertThat(client.get(HOST, "/other").body()).isEqualTo("one GET /other HTTP/1.1");
+            awaitCount(events, HttpEventType.REQ_REWRITE, 3);
+        } finally {
+            HttpEventManager.getInstance().removeEventConsumer(monitor);
+        }
+        assertThat(first(events, HttpEventType.REQ_HEADER).getHeaders().toString()).contains("GET /v1/a?token=s&x=1 ");
+        assertThat(first(events, HttpEventType.REQ_REWRITE).getHeaders().toString()).contains("GET /v2/a?x=1&debug=1 ");
+        assertThat(events.stream().filter(e -> e.getType() == HttpEventType.REQ_REWRITE).map(HttpEvent::getNote).toList())
+                .containsExactly(null, RewriteRules.N_URL_FAILED, RewriteRules.N_URL_FAILED);
+    }
+
+    @Test
     void aDelay_holdsTheResponseBack_andKeepsTheConnectionInStep() throws Exception {
         routeAll(proxy.http((in, out, socket) -> {
             for (String head; !(head = head(in)).isEmpty(); ) {

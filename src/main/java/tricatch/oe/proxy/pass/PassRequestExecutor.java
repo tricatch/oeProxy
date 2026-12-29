@@ -433,6 +433,9 @@ public class PassRequestExecutor implements Stopable {
                     if (Rewriting.mock(plan, httpRequest, clientIn, clientOut, this.ownerIdentifier, rid, this.monitored)) break;
                     continue;
                 }
+                // Also before routing: a vhost's locations see the changed path.
+                Rewriting.Url url = Rewriting.url(plan, requestHeaders, httpRequest);
+                httpRequest = url.request();
 
                 String vhostKey = HostNames.vhostKey(this.virtualHosts, httpRequest.getHost());
                 VirtualPath virtualPath;
@@ -513,9 +516,9 @@ public class PassRequestExecutor implements Stopable {
                 // A changed request writes its own headers and body; an upgrade's frames are relayed as they are.
                 HttpStream.Connection rewritten = null;
                 if (this.rewritePlan != null && this.rewritePlan.changesRequest() && !this.webSocketRequest) {
-                    rewritten = Rewriting.request(this.rewritePlan, requestHeaders, httpRequest, clientIn, serverOut, this.ownerIdentifier, rid, this.monitored);
+                    rewritten = Rewriting.request(this.rewritePlan, requestHeaders, httpRequest, clientIn, serverOut, url.note(), this.ownerIdentifier, rid, this.monitored);
                 } else {
-                    Rewriting.applyToRequest(this.rewritePlan, requestHeaders, this.ownerIdentifier, rid, this.monitored);
+                    Rewriting.applyToRequest(this.rewritePlan, requestHeaders, url.note(), this.ownerIdentifier, rid, this.monitored);
                     //write-req-header
                     serverOut.writeHeaders(requestHeaders);
                 }

@@ -37,6 +37,11 @@ import java.util.regex.Pattern;
  *     path: /v1/users/**             # optional: Ant pattern(s) of the path without the query, /** by default
  *     method: [GET, POST]            # optional: every method by default
  *   request:
+ *     url:                           # optional: find-and-replace in the path and query, as they are sent
+ *       replace: [ { find: "/v1/", with: "/v2/" } ]
+ *     query:                         # optional: after url.replace
+ *       - "debug=1"                  # sets the parameter (plain text, the proxy encodes it)
+ *       - "--token"                  # removes it
  *     header:
  *       - "X-Debug: 1"               # sets the header
  *       - "--Cookie"                 # removes it
@@ -60,6 +65,7 @@ import java.util.regex.Pattern;
  * with the {@code Content-Type} charset (UTF-8 by default) and sends the result uncompressed. A
  * body it cannot edit (larger, another encoding, not text) is sent as it was, with a note.
  * Every enabled rule that matches a request applies, in document order (see {@link RewritePlan}).
+ * Rules match the URL as received; a changed one then picks the vhost location. The host stays.
  * The framing headers ({@link #PROTECTED_HEADERS}) cannot be changed: the proxy sets them itself.
  *
  * <p>{@link #problems} checks a document without applying it (for an editor); {@link #parse}
@@ -104,6 +110,12 @@ public final class RewriteRules {
     public static final String P_METHOD_INVALID = "method.invalid";
     /** {@code request}, {@code response} or {@code body} is not a mapping. */
     public static final String P_SECTION_MAP = "section.map";
+    /** {@code request.url} has no {@code replace}. */
+    public static final String P_URL_REPLACE = "url.replace";
+    /** {@code request.query} is not a list. */
+    public static final String P_QUERY_LIST = "query.list";
+    /** A query change is neither {@code "name=value"} nor {@code "--name"}. */
+    public static final String P_QUERY_INVALID = "query.invalid";
     /** {@code header} is not a list. */
     public static final String P_HEADER_LIST = "header.list";
     /** A header change is neither {@code "Name: value"} nor {@code "--Name"}. */
@@ -131,7 +143,9 @@ public final class RewriteRules {
     /** The longest {@code response.delay}, in milliseconds. */
     public static final int MAX_DELAY_MS = 120_000;
 
-    // Notes of a RES_REWRITE event (HttpEvent.getNote()): why a rule's body was not sent. Stable codes.
+    // Notes of a REQ_REWRITE or RES_REWRITE event (HttpEvent.getNote()): why a change was not made. Stable codes.
+    /** The changed URL does not start with {@code /}, or a regex replacement of it failed: it was sent as it was. */
+    public static final String N_URL_FAILED = "url.failed";
     /** {@code body.file} is set but file access is off ({@code ReverseProxyServer.setRewriteFileAccess}). */
     public static final String N_FILE_ACCESS = "file.access";
     /** {@code body.file} is larger than {@link #MAX_BODY}. */
@@ -157,7 +171,8 @@ public final class RewriteRules {
 
     private static final Set<String> RULE_KEYS = Set.of("name", "enabled", "match", "request", "response");
     private static final Set<String> MATCH_KEYS = Set.of("host", "path", "method");
-    private static final Set<String> REQUEST_KEYS = Set.of("header", "body");
+    private static final Set<String> REQUEST_KEYS = Set.of("url", "query", "header", "body");
+    private static final Set<String> URL_KEYS = Set.of("replace");
     private static final Set<String> RESPONSE_KEYS = Set.of("mock", "status", "delay", "header", "body");
     private static final Set<String> BODY_KEYS = Set.of("text", "file", "replace");
     private static final Set<String> REPLACE_KEYS = Set.of("find", "with", "regex");
@@ -291,6 +306,8 @@ public final class RewriteRules {
                 if (method != null) methods = methods(method);
             }
 
+            List<RewriteRule.Replace> urlReplace = List.of();
+            List<QueryOp> query = List.of();
             List<HeaderOp> reqHeaders = List.of();
             RewriteRule.Body reqBody = null;
             // An empty section ("response:" with every line under it commented out) changes nothing.
@@ -298,6 +315,8 @@ public final class RewriteRules {
             if (request != null) {
                 if (request instanceof MappingNode rm) {
                     Map<String, Node> rk = keys(rm, REQUEST_KEYS);
+                    urlReplace = url(rk.get("url"));
+                    query = query(rk.get("query"));
                     reqHeaders = headers(rk.get("header"));
                     reqBody = body(rk.get("body"));
                 } else {
@@ -329,11 +348,11 @@ public final class RewriteRules {
             }
 
             if (problems.size() > before) return null;
-            if (!mock && reqHeaders.isEmpty() && reqBody == null && resHeaders.isEmpty() && status == null && delay == null && body == null) {
+            if (!mock && urlReplace.isEmpty() && query.isEmpty() && reqHeaders.isEmpty() && reqBody == null && resHeaders.isEmpty() && status == null && delay == null && body == null) {
                 problem(m, P_RULE_NO_ACTION, null);
                 return null;
             }
-            return new RewriteRule(label, line(m), enabled, host, paths, methods, reqHeaders, reqBody, status, delay, resHeaders, body, mock);
+            return new RewriteRule(label, line(m), enabled, host, paths, methods, urlReplace, query, reqHeaders, reqBody, status, delay, resHeaders, body, mock);
         }
 
         /** A YAML 1.1 boolean: true, yes and on (any case) are true. */
@@ -378,6 +397,37 @@ public final class RewriteRules {
                 String s = text(e);
                 if (s == null || !METHOD.matcher(s.strip()).matches()) problem(e, P_METHOD_INVALID, null);
                 else out.add(s.strip().toUpperCase(Locale.ROOT));
+            }
+            return out;
+        }
+
+        private List<RewriteRule.Replace> url(Node node) {
+            node = empty(node);
+            if (node == null) return List.of();
+            if (!(node instanceof MappingNode um)) {
+                problem(node, P_SECTION_MAP, "url");
+                return List.of();
+            }
+            int before = problems.size();
+            Node replace = keys(um, URL_KEYS).get("replace");
+            if (replace != null) return replaces(replace);
+            if (problems.size() == before) problem(um, P_URL_REPLACE, null);
+            return List.of();
+        }
+
+        private List<QueryOp> query(Node node) {
+            node = empty(node);
+            if (node == null) return List.of();
+            if (!(node instanceof SequenceNode list)) {
+                problem(node, P_QUERY_LIST, null);
+                return List.of();
+            }
+            List<QueryOp> out = new ArrayList<>();
+            for (Node e : list.getValue()) {
+                String s = text(e);
+                QueryOp op = s == null ? null : QueryOp.parse(s);
+                if (op == null) problem(e, P_QUERY_INVALID, null);
+                else out.add(op);
             }
             return out;
         }

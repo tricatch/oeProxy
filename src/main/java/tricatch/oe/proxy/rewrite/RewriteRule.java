@@ -15,6 +15,8 @@ import java.util.regex.Pattern;
  * @param host            the host it matches, lower case: a name, or {@code *.name} for every name below it
  * @param paths           Ant patterns of the path without the query; {@code /**} when the rule names none
  * @param methods         upper-case methods it matches; empty for every method
+ * @param urlReplace      find-and-replaces of the request's path and query, in order
+ * @param query           query parameter changes, made after them, in order
  * @param requestHeaders  header changes of the request, in order
  * @param requestBody     what the rule does to the request body, or null
  * @param status          the response status to send instead, or null
@@ -24,7 +26,7 @@ import java.util.regex.Pattern;
  * @param mock            whether the proxy answers itself, without sending the request upstream
  */
 public record RewriteRule(String label, int line, boolean enabled, String host, List<String> paths, Set<String> methods,
-                          List<HeaderOp> requestHeaders, Body requestBody,
+                          List<Replace> urlReplace, List<QueryOp> query, List<HeaderOp> requestHeaders, Body requestBody,
                           Integer status, Integer delayMs, List<HeaderOp> responseHeaders, Body responseBody, boolean mock) {
 
     private static final AntPathMatcher PATH_MATCHER = new AntPathMatcher.Builder().build();
@@ -47,7 +49,7 @@ public record RewriteRule(String label, int line, boolean enabled, String host, 
     }
 
     /**
-     * One find-and-replace in a body's text: every occurrence of {@code find} becomes {@code with}.
+     * One find-and-replace in a text (a body, or a URL's path and query): every occurrence of {@code find} becomes {@code with}.
      * With {@code regex}, {@code find} is a Java regular expression and {@code with} may refer to
      * its groups ({@code $1}); otherwise both are taken literally.
      */

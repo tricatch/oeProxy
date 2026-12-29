@@ -148,6 +148,11 @@ ReverseProxyServer.setRewriteRules(null);                     // 규칙 해제
     path: /v1/users/**             # 선택. 쿼리를 뺀 경로의 Ant 패턴(목록 가능). 기본 /**
     method: [GET, POST]            # 선택. 기본은 모든 메서드
   request:
+    url:                           # 선택. 경로와 쿼리에서 찾아 바꾸기 (주소에 인코딩된 그대로)
+      replace: [ { find: "/v1/", with: "/v2/" } ]
+    query:                         # 선택. url.replace 다음에 적용
+      - "debug=1"                  # 설정 (없으면 끝에 추가). 인코딩하지 않은 글자로 씀
+      - "--token"                  # 삭제
     header:
       - "X-Debug: 1"               # 설정 (같은 이름의 줄을 모두 바꿈)
       - "--Cookie"                 # 삭제
@@ -173,6 +178,11 @@ ReverseProxyServer.setRewriteRules(null);                     // 규칙 해제
 - `delay`는 업스트림의 응답이 오기 시작한 뒤(`mock`이면 요청을 다 받은 뒤) 그 시간만큼 기다렸다가 응답을 보냅니다.
   실제 응답 시간에 더해지며, 프록시의 읽기 타임아웃(504)에는 들어가지 않습니다. 502·504처럼 프록시가 만든
   오류 페이지와 WebSocket에는 적용되지 않습니다. `RES_REWRITE` 이벤트는 기다린 뒤에 만들어집니다.
+- `url`과 `query`는 라우팅 전에 적용됩니다. 규칙의 `match`는 받은 그대로의 경로로 판단하고, vhost의 location은
+  바뀐 경로로 고릅니다. 호스트는 바꿀 수 없습니다. `query`의 이름과 값은 프록시가 퍼센트 인코딩하고, 같은 이름이
+  여러 개면 첫 자리에 하나만 남깁니다. 나머지 파라미터는 받은 그대로입니다. `url.replace`의 결과에 공백, `#`,
+  ASCII가 아닌 글자가 있으면 인코딩합니다. 결과가 `/`로 시작하지 않거나 정규식 그룹이 없으면 URL을 바꾸지 않고
+  `REQ_REWRITE`의 note(`N_URL_FAILED`)로 알립니다. WebSocket 업그레이드 요청에도 적용됩니다.
 - `replace`는 본문 전체를 정한 규칙이 있으면 그 본문에, 없으면 원래 본문에 적용됩니다. 원래 본문을 고칠
   때는 본문을 끝까지(16MB까지, `MAX_BODY`) 모은 뒤 chunked 틀과 gzip·deflate 압축을 풀고,
   `Content-Type`의 charset(없으면 UTF-8)으로 읽어 바꾼 다음, 압축 없이 `Content-Length`를 붙여 보냅니다.
@@ -197,9 +207,9 @@ ReverseProxyServer.setRewriteRules(null);                     // 규칙 해제
 - 규칙은 모든 오너에게 적용됩니다. 여러 오너가 함께 쓰는 서버에서는 설정하지 마세요.
 - 검사 결과(`RewriteProblem.code()`)는 `RewriteRules.P_*` 상수 중 하나입니다. 라이브러리는 UI 언어를
   모르므로 애플리케이션이 코드를 자기 메시지로 바꿔 보여 줍니다.
-- 모니터 이벤트: 규칙이 무언가를 바꾸면 `REQ_REWRITE`(바뀐 요청 헤더)와 `RES_REWRITE`(바뀐 응답 헤더)가
+- 모니터 이벤트: 규칙이 무언가를 바꾸면 `REQ_REWRITE`(바뀐 요청 줄과 헤더)와 `RES_REWRITE`(바뀐 응답 헤더)가
   더해집니다. `getRules()`는 적용된 규칙 이름, `RES_REWRITE`의 `getNote()`는 본문을 바꾸지 못한 이유
-  (`RewriteRules.N_*`) 또는 null입니다. 요청 본문에 대한 이유는 `REQ_REWRITE`의 `getNote()`에 있습니다.
+  (`RewriteRules.N_*`) 또는 null입니다. URL과 요청 본문에 대한 이유는 `REQ_REWRITE`의 `getNote()`에 있습니다.
   `REQ_HEADER`/`RES_HEADER`는 계속 받은 그대로의 헤더이고, 본문을 바꾼 메시지의 `REQ_BODY`/`RES_BODY`는
   보낸 본문(압축 없음)입니다.
 

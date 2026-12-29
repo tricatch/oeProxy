@@ -2,18 +2,20 @@ package tricatch.oe.proxy.rewrite;
 
 import tricatch.oe.proxy.http.io.HeaderLines;
 
+import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.List;
 
 /**
  * What the enabled rules that match one request change, combined in document order: every
- * matching rule's header changes and find-and-replaces apply one after another, and for the status,
+ * matching rule's URL, query and header changes and find-and-replaces apply one after another, and for the status,
  * the delay and a whole body (text or file) the last rule that sets one wins. The find-and-replaces of a
  * message apply to its whole body when one is set, else to the original body.
  */
 public final class RewritePlan {
 
     private final List<String> rules = new ArrayList<>();
+    private final List<RewriteRule> urlRules = new ArrayList<>();
     private final List<HeaderOp> requestHeaders = new ArrayList<>();
     private final List<HeaderOp> responseHeaders = new ArrayList<>();
     private final List<RewriteRule.Replace> requestReplace = new ArrayList<>();
@@ -29,6 +31,7 @@ public final class RewritePlan {
     void add(RewriteRule rule) {
         rules.add(rule.label());
         if (rule.mock()) mock = true;
+        if (!rule.urlReplace().isEmpty() || !rule.query().isEmpty()) urlRules.add(rule);
         requestHeaders.addAll(rule.requestHeaders());
         responseHeaders.addAll(rule.responseHeaders());
         if (rule.status() != null) status = rule.status();
@@ -57,9 +60,36 @@ public final class RewritePlan {
         return List.copyOf(rules);
     }
 
-    /** Whether the request changes: its headers, its body, or its Accept-Encoding for a response body to edit. */
+    /** Whether the request changes: its URL, its headers, its body, or its Accept-Encoding for a response body to edit. */
     public boolean changesRequest() {
-        return !requestHeaders.isEmpty() || changesRequestBody() || editsResponseBody();
+        return changesUrl() || !requestHeaders.isEmpty() || changesRequestBody() || editsResponseBody();
+    }
+
+    public boolean changesUrl() {
+        return !urlRules.isEmpty();
+    }
+
+    /**
+     * The request target (path and query) with every rule's changes made, each rule's
+     * find-and-replaces before its query changes. A character that cannot stand in a request line
+     * is percent-encoded, so no replacement can break the line.
+     *
+     * @throws RuntimeException when a regex replacement fails (a group its {@code with} names does not exist)
+     */
+    public String applyUrl(String target) {
+        String t = target;
+        for (RewriteRule r : urlRules) {
+            for (RewriteRule.Replace x : r.urlReplace()) t = x.apply(t);
+            for (QueryOp op : r.query()) t = op.apply(t);
+        }
+        if (t.equals(target)) return target;
+        StringBuilder b = new StringBuilder(t.length());
+        for (byte x : t.getBytes(StandardCharsets.UTF_8)) {
+            int c = x & 0xff;
+            if (c <= 0x20 || c >= 0x7f || c == '#') b.append(String.format("%%%02X", c));
+            else b.append((char) c);
+        }
+        return b.toString();
     }
 
     public boolean changesRequestBody() {

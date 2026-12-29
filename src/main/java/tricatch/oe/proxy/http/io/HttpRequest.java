@@ -53,6 +53,11 @@ public class HttpRequest {
         return path;
     }
     
+    /** This request with another path (and query). */
+    public HttpRequest withPath(String path) {
+        return new HttpRequest(method, path, version, host, connection, contentLength, httpStream, headers);
+    }
+
     /**
      * Get HTTP version
      * @return HTTP version

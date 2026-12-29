@@ -71,6 +71,49 @@ class RewriteRulesTest {
                 new RewriteProblem(3, RewriteRules.P_STATUS_INVALID, null));
     }
 
+    private static String url(String request, String target) {
+        return RewriteRules.parse("- { match: { host: a.com }, request: " + request + " }").plan("a.com", "GET", target).applyUrl(target);
+    }
+
+    @Test
+    void theQuery_isSetAndRemoved_leavingTheRestAsWritten() {
+        assertThat(url("{ query: [ 'debug=1' ] }", "/a")).isEqualTo("/a?debug=1");
+        assertThat(url("{ query: [ 'debug=1' ] }", "/a?")).isEqualTo("/a?debug=1");
+        assertThat(url("{ query: [ 'b=2' ] }", "/a?a=%7e&b=1&c&b=3&d=x+y")).isEqualTo("/a?a=%7e&b=2&c&d=x+y");
+        assertThat(url("{ query: [ '--b' ] }", "/a?b=1&c=2&b")).isEqualTo("/a?c=2");
+        assertThat(url("{ query: [ '--b' ] }", "/a?b=1")).isEqualTo("/a");
+        assertThat(url("{ query: [ '--b' ] }", "/a?c=100%")).isEqualTo("/a?c=100%");
+        assertThat(url("{ query: [ 'q=' ] }", "/a?q=1")).isEqualTo("/a?q=");
+        assertThat(url("{ query: [ '검색=가 &+%=#' ] }", "/a?%EA%B2%80%EC%83%89=1"))
+                .isEqualTo("/a?%EA%B2%80%EC%83%89=%EA%B0%80%20%26%2B%25%3D%23");
+    }
+
+    @Test
+    void theUrl_isReplaced_beforeTheQuery_ruleByRule() {
+        assertThat(url("{ url: { replace: [ { find: /v1/, with: /v2/ } ] }, query: [ 'a=2' ] }", "/v1/x?a=1")).isEqualTo("/v2/x?a=2");
+        assertThat(url("{ url: { replace: [ { find: '^/u/([0-9]+)', with: '/users?id=$1', regex: true } ] } }", "/u/7")).isEqualTo("/users?id=7");
+        // Nothing a replacement writes can end the request line.
+        assertThat(url("{ url: { replace: [ { find: x, with: \"가 \\r\\n#\" } ] } }", "/x")).isEqualTo("/%EA%B0%80%20%0D%0A%23");
+        RewriteRules two = RewriteRules.parse("""
+                - { match: { host: a.com }, request: { query: [ 'v=1' ] } }
+                - { match: { host: a.com }, request: { url: { replace: [ { find: 'v=1', with: 'v=2' } ] } } }
+                """);
+        assertThat(two.plan("a.com", "GET", "/").applyUrl("/")).isEqualTo("/?v=2");
+        assertThat(two.plan("a.com", "GET", "/").changesRequest()).isTrue();
+    }
+
+    @Test
+    void urlAndQueryMistakes_haveTheirCodes() {
+        assertThat(codes("- { match: { host: a.com }, request: { url: /v2 } }")).containsExactly(RewriteRules.P_SECTION_MAP);
+        assertThat(codes("- { match: { host: a.com }, request: { url: {} } }")).containsExactly(RewriteRules.P_URL_REPLACE);
+        assertThat(codes("- { match: { host: a.com }, request: { url: { replace: [ { find: '(', with: a, regex: true } ] } } }")).containsExactly(RewriteRules.P_REGEX_INVALID);
+        assertThat(codes("- { match: { host: a.com }, request: { query: 'a=1' } }")).containsExactly(RewriteRules.P_QUERY_LIST);
+        for (String bad : List.of("a", "'=1'", "'--'", "{ a: 1 }", "1")) {
+            assertThat(codes("- { match: { host: a.com }, request: { query: [ " + bad + " ] } }")).as(bad).containsExactly(RewriteRules.P_QUERY_INVALID);
+        }
+        assertThat(codes("- { match: { host: a.com }, request: { query: [] } }")).containsExactly(RewriteRules.P_RULE_NO_ACTION);
+    }
+
     @Test
     void aDelay_isANumberOfMilliseconds_andAnActionOfItsOwn() {
         for (String ok : List.of("1", "3000", "120000")) {
