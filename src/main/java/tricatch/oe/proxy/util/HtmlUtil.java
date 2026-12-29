@@ -95,9 +95,10 @@ public class HtmlUtil {
     /** A response the proxy makes itself; the connection ends after it. */
     public record Page(HeaderLines headers, byte[] body) {
 
-        public void writeTo(HttpStreamWriter out) throws IOException {
+        /** @param head whether it answers a HEAD request, which gets no body */
+        public void writeTo(HttpStreamWriter out, boolean head) throws IOException {
             out.writeHeaders(headers);
-            out.write(body);
+            if (!head) out.write(body);
             out.flush();
         }
     }

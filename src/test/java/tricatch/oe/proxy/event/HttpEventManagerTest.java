@@ -314,4 +314,28 @@ class HttpEventManagerTest {
         manager.removeEventConsumer(later);
         assertThat(manager.hasSubscriber(clientId)).isFalse();
     }
+
+    @Test
+    void errorsInAConsumer_doNotEndTheWorkers() throws Exception {
+        HttpEventManager manager = HttpEventManager.getInstance();
+        String clientId = "test-client-" + UUID.randomUUID();
+        CountDownLatch delivered = new CountDownLatch(1);
+        HttpEventConsumer consumer = new HttpEventConsumer() {
+            public String getClientId() { return clientId; }
+            public String getChannelId() { return "c"; }
+            public void process(HttpEvent event) {
+                if (event.getRid().equals("last")) delivered.countDown();
+                else throw new OutOfMemoryError("simulated");
+            }
+        };
+        manager.addEventConsumer(consumer);
+        try {
+            for (int i = 0; i < 20; i++) manager.enqueue(new HttpEvent(clientId, "r" + i, HttpEventType.REQ_HEADER));
+            manager.enqueue(new HttpEvent(clientId, "last", HttpEventType.REQ_HEADER));
+            assertThat(delivered.await(5, TimeUnit.SECONDS)).isTrue();
+        } finally {
+            manager.removeEventConsumer(consumer);
+            manager.shutdown(); // a fresh pool for the other tests
+        }
+    }
 }

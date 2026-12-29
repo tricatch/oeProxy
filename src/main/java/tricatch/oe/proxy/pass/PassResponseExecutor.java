@@ -207,7 +207,10 @@ public class PassResponseExecutor implements Stopable {
                 // Before the end is told: the request thread may put another connection in place then.
                 else passRequestExecutor.setServerSoTimeout(passRequestExecutor.getServerReadTimeout());
                 passRequestExecutor.responseEnded();
-                if (closing) break;
+                if (closing) {
+                    if (untilClose) passRequestExecutor.endClientOutput();
+                    break;
+                }
 
                 LockSupport.unpark(this.passRequestExecutor.getThread());
             }

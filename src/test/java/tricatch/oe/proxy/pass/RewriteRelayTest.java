@@ -400,7 +400,7 @@ class RewriteRelayTest {
         try (Client client = proxy.client(HOST)) {
             client.send("HEAD / HTTP/1.1\r\nHost: " + HOST + "\r\n\r\n");
             String head = head(client.in);
-            assertThat(head).contains("X-Seen: 1", "Content-Length: 8");
+            assertThat(head).contains("X-Seen: 1").doesNotContain("Content-Length");
             assertThat(client.get(HOST, "/").body()).isEqualTo("replaced");
         }
     }
@@ -1141,6 +1141,8 @@ class RewriteRelayTest {
                   response: { body: { replace: [ { find: up, with: down } ] } }
                 - match: { host: HOST, path: /own }
                   response: { header: [ "Cache-Control: max-age=5", "ETag: mine" ] }
+                - match: { host: HOST, path: /cors }
+                  response: { header: [ "Access-Control-Allow-Origin: *" ] }
                 - match: { host: HOST, path: /slow }
                   response: { delay: 1 }
                 - match: { host: HOST, path: /mock }
@@ -1151,6 +1153,8 @@ class RewriteRelayTest {
             assertThat(body.body()).isEqualTo("downstream");
             assertThat(body.headers()).contains("Cache-Control: no-store").doesNotContain("ETag", "Last-Modified", "max-age");
             assertThat(client.get(HOST, "/own").headers()).contains("Cache-Control: max-age=5", "ETag: mine").doesNotContain("no-store");
+            // An application may read these; "no-store" is enough for a body that is the upstream's.
+            assertThat(client.get(HOST, "/cors").headers()).contains("ETag: \"1\"", "Last-Modified: ", "Cache-Control: no-store").doesNotContain("max-age");
             assertThat(client.get(HOST, "/mock").headers()).contains(" 301 ", "Cache-Control: no-store");
             for (String unchanged : List.of("/slow", "/other")) {
                 assertThat(client.get(HOST, unchanged).headers()).contains("ETag: \"1\"", "max-age=600").doesNotContain("no-store");
@@ -1225,6 +1229,114 @@ class RewriteRelayTest {
                 """);
         try (Client client = proxy.client(HOST)) {
             assertThat(client.get(HOST, "/").body()).isEqualTo("upstream");
+        }
+    }
+
+    @Test
+    void aPartOfABodyToEdit_isSentAsReceived() throws Exception {
+        List<String> heads = new CopyOnWriteArrayList<>();
+        routeAll(proxy.http((in, out, socket) -> {
+            for (String head; !(head = head(in)).isEmpty(); ) {
+                heads.add(head);
+                out.write("HTTP/1.1 206 Partial Content\r\nETag: x\r\nContent-Range: bytes 0-1/8\r\nContent-Length: 2\r\n\r\nup".getBytes(StandardCharsets.ISO_8859_1));
+                out.flush();
+            }
+        }));
+        rules("""
+                - match: { host: HOST }
+                  response: { body: { replace: [ { find: up, with: down } ] } }
+                """);
+        List<HttpEvent> events = new CopyOnWriteArrayList<>();
+        HttpEventConsumer monitor = monitor(events);
+        HttpEventManager.getInstance().addEventConsumer(monitor);
+        try (Client client = proxy.client(HOST)) {
+            client.send("GET /video.mp4 HTTP/1.1\r\nHost: " + HOST + "\r\nRange: bytes=0-1\r\nIf-Range: x\r\n\r\n");
+            Response part = client.read();
+            assertThat(part.status()).contains(" 206 ");
+            assertThat(part.body()).isEqualTo("up");
+            assertThat(part.headers()).contains("Content-Range: bytes 0-1/8", "ETag: x");
+            awaitCount(events, HttpEventType.RES_REWRITE, 1);
+        } finally {
+            HttpEventManager.getInstance().removeEventConsumer(monitor);
+        }
+        assertThat(heads.get(0)).contains("Range: bytes=0-1", "If-Range: x");
+        assertThat(first(events, HttpEventType.RES_REWRITE).getNote()).isEqualTo("body.partial");
+    }
+
+    @Test
+    void aResponseWithoutBody_getsAnEmptyOne_whateverItsHeadersSay() throws Exception {
+        routeAll(proxy.http((in, out, socket) -> {
+            for (String head; !(head = head(in)).isEmpty(); ) {
+                String lines = head.startsWith("GET /chunked") ? "204 No Content\r\nTransfer-Encoding: chunked"
+                        : head.startsWith("GET /length") ? "304 Not Modified\r\nContent-Length: 1234"
+                        : "204 No Content";
+                out.write(("HTTP/1.1 " + lines + "\r\n\r\n").getBytes(StandardCharsets.ISO_8859_1));
+                out.flush();
+            }
+        }));
+        rules("""
+                - match: { host: HOST }
+                  response: { status: 200 }
+                - match: { host: HOST, path: /edit }
+                  response: { body: { replace: [ { find: a, with: b } ] } }
+                """);
+        try (Client client = proxy.client(HOST)) {
+            for (String path : List.of("/edit", "/chunked", "/length")) {
+                Response response = client.get(HOST, path);
+                assertThat(response.status()).as(path).isEqualTo("HTTP/1.1 200 OK");
+                assertThat(response.headers()).as(path).contains("Content-Length: 0").doesNotContain("Transfer-Encoding", "1234");
+            }
+        }
+    }
+
+    @Test
+    void aBodyIsDecodedAsItCame_whenTheRuleRemovesItsEncoding() throws Exception {
+        java.io.ByteArrayOutputStream zipped = new java.io.ByteArrayOutputStream();
+        try (OutputStream gzip = new java.util.zip.GZIPOutputStream(zipped)) {
+            gzip.write("upstream".getBytes(StandardCharsets.UTF_8));
+        }
+        List<String> uploads = new CopyOnWriteArrayList<>();
+        routeAll(proxy.http((in, out, socket) -> {
+            for (String head; !(head = head(in)).isEmpty(); ) {
+                uploads.add(new String(in.readNBytes(contentLength(head)), StandardCharsets.UTF_8));
+                out.write(("HTTP/1.1 200 OK\r\nContent-Encoding: gzip\r\nContent-Length: " + zipped.size() + "\r\n\r\n").getBytes(StandardCharsets.ISO_8859_1));
+                out.write(zipped.toByteArray());
+                out.flush();
+            }
+        }));
+        rules("""
+                - match: { host: HOST }
+                  request: { header: [ "--Content-Encoding" ], body: { replace: [ { find: up, with: down } ] } }
+                  response: { header: [ "--Content-Encoding" ], body: { replace: [ { find: up, with: down } ] } }
+                """);
+        try (Client client = proxy.client(HOST)) {
+            client.send("POST / HTTP/1.1\r\nHost: " + HOST + "\r\nContent-Encoding: gzip\r\nContent-Length: " + zipped.size() + "\r\n\r\n");
+            client.out.write(zipped.toByteArray());
+            client.out.flush();
+            Response response = client.read();
+            assertThat(response.body()).isEqualTo("downstream");
+            assertThat(response.headers()).doesNotContain("Content-Encoding");
+        }
+        assertThat(uploads).containsExactly("downstream");
+    }
+
+    @Test
+    void aHeadRequest_doesNotGetTheLengthOfABodyThatIsChanged() throws Exception {
+        routeAll(proxy.http((in, out, socket) -> {
+            while (!head(in).isEmpty()) {
+                out.write("HTTP/1.1 200 OK\r\nContent-Encoding: gzip\r\nContent-Length: 5000\r\n\r\n".getBytes(StandardCharsets.ISO_8859_1));
+                out.flush();
+            }
+        }));
+        rules("""
+                - match: { host: HOST, path: /changed }
+                  response: { body: { text: hi } }
+                """);
+        try (Client client = proxy.client(HOST)) {
+            client.send("HEAD /changed HTTP/1.1\r\nHost: " + HOST + "\r\n\r\n");
+            assertThat(head(client.in)).contains(" 200 ").doesNotContain("5000", "gzip");
+            client.send("HEAD /other HTTP/1.1\r\nHost: " + HOST + "\r\n\r\n");
+            assertThat(head(client.in)).contains("Content-Length: 5000", "gzip");
         }
     }
 }

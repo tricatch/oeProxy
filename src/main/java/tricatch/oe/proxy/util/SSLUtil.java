@@ -15,6 +15,8 @@ import javax.net.ssl.TrustManagerFactory;
 import java.nio.file.Path;
 import java.security.KeyStore;
 import java.security.PrivateKey;
+import java.security.interfaces.RSAPrivateKey;
+import java.security.interfaces.RSAPublicKey;
 import java.security.cert.X509Certificate;
 
 public class SSLUtil {
@@ -65,6 +67,12 @@ public class SSLUtil {
             } else {
                 rootPrivateKey = keyTool.readPrivateKey(
                         keyPath.getParent().toString(), keyPath.getFileName().toString());
+            }
+
+            // Else the start goes well and every handshake fails.
+            if (rootCertificate.getPublicKey() instanceof RSAPublicKey certKey && rootPrivateKey instanceof RSAPrivateKey key
+                    && !certKey.getModulus().equals(key.getModulus())) {
+                throw new ConfigException("the CA certificate " + ca.getCert() + " and the private key " + ca.getPriKey() + " do not belong together");
             }
 
             KeyStore ks = KeyStore.getInstance(KeyStore.getDefaultType());

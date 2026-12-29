@@ -10,6 +10,7 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 class SSLUtilTest {
 
@@ -26,6 +27,10 @@ class SSLUtilTest {
             config.getCa().setPriKey(key.getFileName().toString());
 
             assertThat(SSLUtil.initializeSSLContext(config)).isNotNull();
+
+            CertificateKeyPair other = new RootCertificateCreator().generateRootCertificate("Other CA");
+            new KeyTool().writePrivateKey(other.getPrivateKey(), ".", key.getFileName().toString());
+            assertThatThrownBy(() -> SSLUtil.initializeSSLContext(config)).hasMessageContaining("do not belong together");
         } finally {
             Files.deleteIfExists(cert);
             Files.deleteIfExists(key);

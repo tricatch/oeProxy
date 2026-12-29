@@ -80,6 +80,16 @@ public class VirtualHostUtil {
 
             Collections.sort(virtualPathListExact, virtualPathcomparator);
             Collections.sort(virtualPathListPattern, virtualPathcomparator);
+            // "/api/" also matches "/api" (see PathMatcher), so that one has to come before it.
+            for (int i = 0; i < virtualPathListExact.size(); i++) {
+                String path = virtualPathListExact.get(i).getPath();
+                if (!path.endsWith("/")) continue;
+                for (int j = i + 1; j < virtualPathListExact.size(); j++) {
+                    if (!path.equals(virtualPathListExact.get(j).getPath() + "/")) continue;
+                    virtualPathListExact.add(i++, virtualPathListExact.remove(j));
+                    break;
+                }
+            }
 
             List<VirtualPath> virtualPathList = new ArrayList<>();
             virtualPathList.addAll(virtualPathListExact);

@@ -100,8 +100,12 @@ public class HttpEventManager {
             } catch (InterruptedException e) {
                 Thread.currentThread().interrupt();
                 break;
-            } catch (Exception e) {
-                logger.error("Worker error: {}", e.getMessage(), e);
+            } catch (Throwable e) {
+                // An Error too (an OutOfMemoryError for one large body, say): nobody starts this loop again.
+                try {
+                    logger.error("Worker error: {}", e.toString(), e);
+                } catch (Throwable ignored) {
+                }
             }
         }
     }

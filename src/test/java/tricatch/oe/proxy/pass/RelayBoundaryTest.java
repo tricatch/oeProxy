@@ -609,4 +609,107 @@ class RelayBoundaryTest {
             }
         }
     }
+
+    // ── Ends that must not wait ────────────────────────────────
+
+    /** Restarts the listener, which must not wait for {@code stuck}; that is closed in any case. */
+    private static void restartsInTime(AutoCloseable stuck) throws Exception {
+        Thread restart = Thread.ofPlatform().daemon().start(() -> {
+            try {
+                ReverseProxyServer.startSslPassServer();
+            } catch (Exception e) {
+                throw new IllegalStateException(e);
+            }
+        });
+        restart.join(8000);
+        boolean waits = restart.isAlive();
+        stuck.close();
+        restart.join(15_000);
+        assertThat(waits).as("the restart waits for the connection").isFalse();
+        assertThat(ReverseProxyServer.isListening()).isTrue();
+    }
+
+    @Test
+    void aClientThatDoesNotRead_doesNotKeepTheProxyFromRestarting() throws Exception {
+        vhost("http", proxy.http((in, out, socket) -> {
+            head(in);
+            out.write("HTTP/1.1 200 OK\r\nContent-Length: 1000000000\r\n\r\n".getBytes());
+            byte[] block = new byte[1 << 16];
+            while (true) out.write(block);
+        }), "/**");
+        Client client = proxy.client(HOST);
+        client.send(request("GET /", ""));
+        assertThat(head(client.in)).contains(" 200 ");
+        Thread.sleep(1500); // until every buffer on the way is full
+        restartsInTime(client.socket);
+    }
+
+    @Test
+    void aBackendThatDoesNotRead_doesNotKeepTheProxyFromRestarting() throws Exception {
+        CountDownLatch over = new CountDownLatch(1);
+        vhost("https", proxy.https(trustedCa, (in, out, socket) -> {
+            head(in);
+            over.await();
+        }), "/**");
+        Client client = proxy.client(HOST);
+        client.send(request("POST /", "Content-Length: 1000000000\r\n"));
+        Thread upload = Thread.ofPlatform().daemon().start(() -> {
+            try {
+                byte[] block = new byte[1 << 16];
+                while (true) client.out.write(block);
+            } catch (IOException ignored) {
+                // the proxy closed the connection
+            }
+        });
+        Thread.sleep(1500);
+        restartsInTime(over::countDown);
+        upload.join(5000);
+        assertThat(upload.isAlive()).as("the client is told").isFalse();
+        client.close();
+    }
+
+    @Test
+    void aResponseWithoutLengthToAnUploadThatWaits_endsWithTheBackends() throws Exception {
+        vhost("http", proxy.http((in, out, socket) -> {
+            head(in);
+            out.write("HTTP/1.1 401 Unauthorized\r\n\r\nno".getBytes());
+            out.flush();
+        }), "/**");
+        for (String protocol : List.of("TLSv1.2", "TLSv1.3")) {
+            try (Client client = proxy.client(HOST, protocol)) {
+                long from = System.nanoTime();
+                client.send(request("PUT /", "Content-Length: 1000\r\n"));
+                assertThat(new String(client.in.readAllBytes(), StandardCharsets.UTF_8)).as(protocol).contains(" 401 ").endsWith("\r\n\r\nno");
+                assertThat((System.nanoTime() - from) / 1_000_000).as(protocol).isLessThan(READ_TIMEOUT - 700L);
+            }
+        }
+    }
+
+    // ── What clients send, and get ─────────────────────────────
+
+    @Test
+    void anEmptyLineBeforeARequest_isIgnored() throws Exception {
+        vhost("http", proxy.http(recording()), "/**");
+        try (Client client = proxy.client(HOST)) {
+            client.send("\r\n" + request("POST /", "Content-Length: 2\r\n") + "hi\r\n" + request("GET /next", ""));
+            assertThat(client.read().status()).contains(" 200 ");
+            assertThat(client.read().status()).contains(" 200 ");
+        }
+        assertThat(received).hasSize(2);
+        assertThat(received.get(1)).startsWith("GET /next ");
+    }
+
+    @Test
+    void anErrorPageForAHeadRequest_hasNoBody() throws Exception {
+        for (boolean configured : new boolean[]{true, false}) {
+            if (configured) vhost("http", 1, "/only");
+            else ReverseProxyServer.clearVirtualHosts(OWNER);
+            try (Client client = proxy.client(HOST)) {
+                client.send(request("HEAD /", ""));
+                String all = new String(client.in.readAllBytes(), StandardCharsets.UTF_8);
+                assertThat(all).startsWith("HTTP/1.1 ").contains("Content-Length: ").endsWith("\r\n\r\n");
+                assertThat(all.indexOf("\r\n\r\n")).isEqualTo(all.length() - 4);
+            }
+        }
+    }
 }

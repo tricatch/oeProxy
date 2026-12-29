@@ -145,6 +145,10 @@ public class PassRequestExecutor implements Stopable {
     private static final int DROP_BODY_IDLE_MS = 2000;
     // How long the response thread may take to answer a request that could not be sent.
     private static final long FAILED_SEND_ANSWER_MS = 2000;
+    // How long stop() lets a client's connection end properly.
+    private static final long STOP_CLOSE_MS = 500;
+    // Empty lines ignored before a request: some clients send one after a request's body.
+    private static final int MAX_LEADING_EMPTY_LINES = 4;
     private static final long DROP_BODY_MAX_MS = 10_000;
     private volatile boolean upstreamEnded = false;
 
@@ -353,6 +357,20 @@ public class PassRequestExecutor implements Stopable {
         closeQuietly(this.clientConnection, "clientConnection");
     }
 
+    /**
+     * Tells the client that a response only the end delimits is complete. The request thread, which
+     * closes the connection, may still be waiting for an upload the client has given up.
+     */
+    void endClientOutput(){
+        Socket client = this.clientSocket;
+        if (client == null) return;
+        try {
+            client.shutdownOutput();
+        } catch (IOException e) {
+            logger.debug("{}, {}", uid, e.getMessage()); // closed already
+        }
+    }
+
     int getServerReadTimeout(){
         return this.serverReadTimeout;
     }
@@ -464,7 +482,8 @@ public class PassRequestExecutor implements Stopable {
                 HeaderLines requestHeaders = new HeaderLines(HTTP.INIT_HEADER_LINES);
                 this.requestHeaders = requestHeaders;
                 this.requestReported = false;
-                int bytesRead = clientIn.readHeaders(requestHeaders, HTTP.MAX_HEADER_LENGTH);
+                this.currentMethod = null; // not the previous request's, should this one be refused early
+                int bytesRead = clientIn.readHeaders(requestHeaders, HTTP.MAX_HEADER_LENGTH, MAX_LEADING_EMPTY_LINES);
 
                 if (bytesRead == -1) {
                     // How every connection normally ends: the client closed it between requests.
@@ -833,6 +852,7 @@ public class PassRequestExecutor implements Stopable {
      *                         rule was still working on: this one is told of as what was sent instead
      */
     void answer(HtmlUtil.Page page, HttpStreamWriter out, boolean responseReported) throws IOException {
+        boolean head = isHead();
         if (this.monitored) {
             // Not parsed again once reported: this may be the response thread, and the request's may
             // be changing the headers.
@@ -845,9 +865,16 @@ public class PassRequestExecutor implements Stopable {
             RewritePlan plan = this.rewritePlan;
             if (responseReported && plan != null) event.setRules(plan.rules());
             HttpEventManager.getInstance().enqueue(event);
-            Rewriting.sentBody(this.ownerIdentifier, this.rid, HttpStream.Flow.RES, HttpEventType.RES_BODY, page.body());
+            if (!head) Rewriting.sentBody(this.ownerIdentifier, this.rid, HttpStream.Flow.RES, HttpEventType.RES_BODY, page.body());
         }
-        page.writeTo(out);
+        page.writeTo(out, head);
+    }
+
+    /** Also for a request refused before it was parsed, which only the request thread's answers are for. */
+    private boolean isHead() {
+        String method = this.currentMethod;
+        if (method != null) return "HEAD".equals(method);
+        return this.requestHeaders.size() > 0 && this.requestHeaders.get(0).toString().startsWith("HEAD ");
     }
 
     /** The current request as its headers describe it, or null when they cannot be parsed. */
@@ -1152,8 +1179,27 @@ public class PassRequestExecutor implements Stopable {
     public void stop() {
         this.stop = true;
         LockSupport.unpark(this.thisThread);
-        closeQuietly(this.serverSocket, "serverSocket");
-        closeQuietly(this.clientSocket, "clientSocket");
+        // Closing a TLS socket waits for a write in progress, and that for a peer that may never read.
+        // With a linger time of 0 it does not wait (nor end properly, which matters to the client only).
+        Socket server = this.serverSocket;
+        if (server != null) {
+            try {
+                server.setSoLinger(true, 0);
+            } catch (SocketException e) {
+                logger.debug("{}, {}", uid, e.getMessage()); // closed already
+            }
+            closeQuietly(server, "serverSocket");
+        }
+        Socket client = this.clientSocket;
+        Thread.ofVirtual().start(() -> {
+            Thread closing = Thread.ofVirtual().start(() -> closeQuietly(client, "clientSocket"));
+            try {
+                closing.join(STOP_CLOSE_MS);
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+            }
+            closeQuietly(this.clientConnection, "clientConnection"); // ends a write in progress
+        });
     }
 
     @Override

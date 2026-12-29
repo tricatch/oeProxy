@@ -75,4 +75,22 @@ class CaGeneratorTest {
         assertThat(java.nio.file.attribute.PosixFilePermissions.toString(Files.getPosixFilePermissions(dir.resolve("ca.pfx"))))
                 .isEqualTo("rw-------");
     }
+
+    @Test
+    void aFailedReplacement_leavesTheOldPair(@TempDir Path dir) throws Exception {
+        org.junit.jupiter.api.Assumptions.assumeTrue(System.getProperty("os.name").startsWith("Windows")); // an open file is locked there
+        new CaGenerator().generate(dir, "Old CA", false);
+        byte[] cert = Files.readAllBytes(dir.resolve("ca.cer"));
+        byte[] key = Files.readAllBytes(dir.resolve("ca.pfx"));
+        for (String locked : new String[]{"ca.pfx", "ca.cer"}) {
+            try (var open = new java.io.FileInputStream(dir.resolve(locked).toFile())) {
+                assertThatThrownBy(() -> new CaGenerator().generate(dir, "New CA", true)).isInstanceOf(java.io.IOException.class);
+            }
+            assertThat(Files.readAllBytes(dir.resolve("ca.cer"))).as(locked).isEqualTo(cert);
+            assertThat(Files.readAllBytes(dir.resolve("ca.pfx"))).as(locked).isEqualTo(key);
+            try (var files = Files.list(dir)) {
+                assertThat(files).as(locked).hasSize(2);
+            }
+        }
+    }
 }

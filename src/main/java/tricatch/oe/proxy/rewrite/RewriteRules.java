@@ -169,6 +169,8 @@ public final class RewriteRules {
     public static final String N_BODY_READ = "body.read";
     /** The body to edit is an event stream (SSE), which may never end: it was sent as it was. */
     public static final String N_BODY_STREAM = "body.stream";
+    /** The response has a part of the body to edit only (206, for a Range request): it was sent as it was. */
+    public static final String N_BODY_PARTIAL = "body.partial";
 
     private static final Pattern DOMAIN = Pattern.compile(
             "^(?=.{1,253}$)(?!(?:.*\\.)?[0-9]+$)[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)*$");

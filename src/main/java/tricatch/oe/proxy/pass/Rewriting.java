@@ -186,8 +186,9 @@ final class Rewriting {
     /**
      * Makes a conditional GET or HEAD unconditional when {@code plan} changes the response: a 304
      * would have the browser show its cached copy, which the rules did not change. Other methods
-     * keep their conditions, which guard a change there. A body to change is asked for as a whole:
-     * a rule cannot be applied to a part, nor would the part's Content-Range fit the result.
+     * keep their conditions, which guard a change there. When the body is replaced, a part of it is
+     * not asked for either: its Content-Range would not fit the rule's body. When it is edited, the
+     * range stays, for a video or a download under the rule's path; such a part is not edited.
      *
      * @return whether a header was removed
      */
@@ -195,7 +196,7 @@ final class Rewriting {
         if (request.getHttpStream() == HttpStream.WEBSOCKET || !("GET".equals(request.getMethod()) || "HEAD".equals(request.getMethod()))) return false;
         if (plan.status() == null && plan.responseHeaders().isEmpty() && !plan.changesResponseBody()) return false;
         boolean dropped = drop(headers, CONDITIONS);
-        if (plan.changesResponseBody()) dropped |= drop(headers, RANGES);
+        if (plan.responseWhole() != null) dropped |= drop(headers, RANGES);
         return dropped;
     }
 
@@ -210,15 +211,21 @@ final class Rewriting {
     }
 
     /**
-     * Keeps a changed response out of caches: the browser would go on using it once the rule is off,
-     * and with the upstream's validators even a 304 would confirm it. Before the rules' own headers,
-     * so that a rule can still set these.
+     * Keeps a changed response out of caches: the browser would go on using it once the rule is off.
+     * The upstream's validators go with a body they do not describe; else they stay, for an
+     * application that reads them. Before the rules' own headers, so that a rule can still set these.
      */
-    private static void preventCaching(HeaderLines headers) {
-        headers.removeHeadersNamed("ETag");
-        headers.removeHeadersNamed("Last-Modified");
+    private static void preventCaching(HeaderLines headers, boolean bodyChanges) {
+        if (bodyChanges) {
+            headers.removeHeadersNamed("ETag");
+            headers.removeHeadersNamed("Last-Modified");
+        }
         headers.removeHeadersNamed("Expires");
         headers.setHeaderLine("Cache-Control: no-store");
+    }
+
+    private static String encoding(HeaderLines headers) {
+        return headers.getHeaderValueAsString("Content-Encoding".getBytes(StandardCharsets.US_ASCII));
     }
 
     private static void requestHeaders(RewritePlan plan, HeaderLines headers) {
@@ -238,6 +245,7 @@ final class Rewriting {
     static HttpStream.Connection request(RewritePlan plan, HeaderLines headers, HttpRequest request,
                                          HttpStreamReader in, HttpStreamWriter out,
                                          String owner, String rid, boolean monitored) throws IOException {
+        String encoding = encoding(headers); // how the body comes, whatever a rule says about it
         requestHeaders(plan, headers);
         Relay relay = sink -> RelayBody.relayRequestBody(owner, rid, HttpStream.Flow.REQ, request, in, sink, false);
         if (!plan.changesRequestBody()) {
@@ -246,7 +254,7 @@ final class Rewriting {
             return RelayBody.relayRequestBody(owner, rid, HttpStream.Flow.REQ, request, in, out, monitored);
         }
         Message message = new Message(HttpStream.Flow.REQ, headers, request.hasBody() ? request.getHttpStream() : HttpStream.NONE,
-                request.getContentLength(), plan.requestWhole(), plan.requestReplace(),
+                request.getContentLength(), encoding, plan.requestWhole(), plan.requestReplace(),
                 setsHeader(plan.requestHeaders(), "Content-Encoding"),
                 owner, rid, plan, monitored, HttpEventType.REQ_REWRITE, HttpEventType.REQ_BODY);
         // The body is read before the headers go out; see askForBody.
@@ -265,15 +273,18 @@ final class Rewriting {
     static HttpStream.Connection respond(RewritePlan plan, HeaderLines headers, HttpResponse response, boolean head,
                                          HttpStreamReader in, HttpStreamWriter out, Timeouts upstreamTimeouts,
                                          String owner, String rid, boolean monitored) throws IOException {
-        boolean events = isEventStream(headers); // the upstream's own type, before the rules change it
+        // The upstream's own type and encoding, before the rules change them.
+        boolean events = isEventStream(headers);
+        String encoding = encoding(headers);
         pause(plan);
         int status = response.getStatusCode();
         if (plan.status() != null && plan.status() != status) {
             status = plan.status();
             setStatus(headers, response.getVersion(), status);
         }
+        boolean partial = response.getStatusCode() == 206 && plan.editsResponseBody();
         // Not for a delay alone, which leaves the response as it is.
-        if (plan.status() != null || !plan.responseHeaders().isEmpty() || plan.changesResponseBody()) preventCaching(headers);
+        if (plan.status() != null || !plan.responseHeaders().isEmpty() || plan.changesResponseBody()) preventCaching(headers, plan.changesResponseBody() && !partial);
         plan.applyResponseHeaders(headers);
 
         boolean bodyAllowed = !head && status != 204 && status != 304;
@@ -281,7 +292,20 @@ final class Rewriting {
         boolean upstreamBody = stream != HttpStream.NONE && stream != HttpStream.NULL;
         Relay relay = sink -> RelayBody.relayResponseBody(owner, rid, HttpStream.Flow.RES, response, in, sink, false);
         // An event stream may never end, and an edit needs its end; a body replaced as a whole does not.
-        String note = bodyAllowed && upstreamBody && events && plan.editsResponseBody() ? RewriteRules.N_BODY_STREAM : null;
+        String note = !bodyAllowed || !upstreamBody ? null
+                : partial ? RewriteRules.N_BODY_PARTIAL
+                : events && plan.editsResponseBody() ? RewriteRules.N_BODY_STREAM : null;
+
+        if (bodyAllowed && !upstreamBody) {
+            // A status changed from 204/304 to one with a body: say that it is empty, or the client
+            // would read until the connection closes, or wait for what the headers still promise.
+            headers.removeHeadersNamed("Transfer-Encoding");
+            headers.setHeaderLine("Content-Length: 0");
+        } else if (head && plan.changesResponseBody()) {
+            // A GET would get the changed body, whose length is not known here.
+            headers.removeHeadersNamed("Content-Length");
+            if (!setsHeader(plan.responseHeaders(), "Content-Encoding")) headers.removeHeadersNamed("Content-Encoding");
+        }
 
         // A status changed to one without a body drops the upstream's, as a whole body does.
         boolean dropUpstream = upstreamBody && (!bodyAllowed || plan.responseWhole() != null);
@@ -292,7 +316,7 @@ final class Rewriting {
 
         if (bodyAllowed && plan.changesResponseBody() && note == null) {
             Message message = new Message(HttpStream.Flow.RES, headers, upstreamBody ? stream : HttpStream.NONE,
-                    response.getContentLength(), plan.responseWhole(), plan.responseReplace(),
+                    response.getContentLength(), encoding, plan.responseWhole(), plan.responseReplace(),
                     setsHeader(plan.responseHeaders(), "Content-Encoding"),
                     owner, rid, plan, monitored, HttpEventType.RES_REWRITE, HttpEventType.RES_BODY);
             message.timeouts = upstreamTimeouts;
@@ -302,10 +326,6 @@ final class Rewriting {
         if (dropUpstream) {
             headers.removeHeadersNamed("Content-Length");
             headers.removeHeadersNamed("Transfer-Encoding");
-        } else if (bodyAllowed && !upstreamBody && !headers.hasHeader(HTTP.HEADER.CONTENT_LENGTH)) {
-            // A status changed from 204/304 to one with a body: say that it is empty, or the
-            // client would read until the connection closes.
-            headers.setHeaderLine("Content-Length: 0");
         }
         if (monitored) rewriteEvent(owner, rid, HttpEventType.RES_REWRITE, headers, plan, note);
         out.writeHeaders(headers);
@@ -437,6 +457,8 @@ final class Rewriting {
         final HeaderLines headers;
         final HttpStream stream;
         final Long contentLength;
+        /** The Content-Encoding the body comes in, or null. */
+        final String encoding;
         final RewriteRule.Body whole;
         final List<RewriteRule.Replace> replace;
         final boolean ruleSetsEncoding;
@@ -449,13 +471,14 @@ final class Rewriting {
         Timeouts timeouts;
         String note;
 
-        Message(HttpStream.Flow flow, HeaderLines headers, HttpStream stream, Long contentLength,
+        Message(HttpStream.Flow flow, HeaderLines headers, HttpStream stream, Long contentLength, String encoding,
                 RewriteRule.Body whole, List<RewriteRule.Replace> replace, boolean ruleSetsEncoding,
                 String owner, String rid, RewritePlan plan, boolean monitored, HttpEventType rewriteType, HttpEventType bodyType) {
             this.flow = flow;
             this.headers = headers;
             this.stream = stream;
             this.contentLength = contentLength;
+            this.encoding = encoding;
             this.whole = whole;
             this.replace = replace;
             this.ruleSetsEncoding = ruleSetsEncoding;
@@ -493,7 +516,6 @@ final class Rewriting {
             }
             // Edit the message's own body.
             if (!hasBody) return asIs(out, relay);
-            String encoding = headerValue("Content-Encoding");
             if (stream == HttpStream.CONTENT_LENGTH && contentLength != null && contentLength > RewriteRules.MAX_BODY) {
                 note = RewriteRules.N_BODY_SIZE;
                 return asIs(out, relay);

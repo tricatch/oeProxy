@@ -209,6 +209,11 @@ public class HttpStreamReader implements Closeable {
      * @throws IOException when I/O error occurs
      */
     public int readHeaders(HeaderLines headers, int maxLineLength) throws IOException {
+        return readHeaders(headers, maxLineLength, 0);
+    }
+
+    /** As above, ignoring up to {@code leadingEmptyLines} empty lines before the first header. */
+    public int readHeaders(HeaderLines headers, int maxLineLength, int leadingEmptyLines) throws IOException {
         if (headers == null) {
             throw new NullPointerException("Headers cannot be null");
         }
@@ -236,6 +241,7 @@ public class HttpStreamReader implements Closeable {
 
             // Check if this is an empty line (end of headers)
             if (bytesRead == 0) {
+                if (headers.size() == 0 && leadingEmptyLines-- > 0) continue;
                 break;
             }
 

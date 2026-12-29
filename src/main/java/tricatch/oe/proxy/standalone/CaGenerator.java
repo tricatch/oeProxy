@@ -10,6 +10,7 @@ import org.slf4j.LoggerFactory;
 import java.io.IOException;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.nio.file.StandardCopyOption;
 import java.nio.file.attribute.PosixFilePermissions;
 
 /**
@@ -63,16 +64,54 @@ public class CaGenerator {
             throw new IOException("failed to generate root certificate: " + e.getMessage(), e);
         }
 
-        KeyTool keyTool = new KeyTool();
-        keyTool.writeCertificate(rootCert.getCertificate(), outDir.toString(), CERT_FILE);
-        // Restricted while it is still empty: nobody else may open it before the key is in it. A file
-        // that is there already is replaced, or one opened earlier would show the new key.
-        Files.deleteIfExists(keyPath);
-        Files.createFile(keyPath);
-        restrictToOwner(keyPath);
-        keyTool.writePrivateKey(rootCert.getPrivateKey(), outDir.toString(), KEY_FILE);
+        // Both are written aside first, and the old key is kept until the new pair is in place: a key
+        // and a certificate that do not belong together would only be noticed in the browser.
+        Path newCert = Files.createTempFile(outDir, "ca", ".cer.new");
+        Path newKey = Files.createTempFile(outDir, "ca", ".pfx.new");
+        Path oldKey = outDir.resolve(newKey.getFileName().toString().replace(".new", ".old"));
+        try {
+            KeyTool keyTool = new KeyTool();
+            keyTool.writeCertificate(rootCert.getCertificate(), outDir.toString(), newCert.getFileName().toString());
+            // Restricted while it is still empty: nobody else may open it before the key is in it.
+            restrictToOwner(newKey);
+            keyTool.writePrivateKey(rootCert.getPrivateKey(), outDir.toString(), newKey.getFileName().toString());
+            publicToAll(newCert);
+
+            boolean replaces = Files.exists(keyPath);
+            if (replaces) Files.move(keyPath, oldKey);
+            try {
+                Files.move(newKey, keyPath);
+                Files.move(newCert, certPath, StandardCopyOption.REPLACE_EXISTING);
+            } catch (IOException e) {
+                if (replaces) Files.move(oldKey, keyPath, StandardCopyOption.REPLACE_EXISTING);
+                else Files.deleteIfExists(keyPath);
+                throw e;
+            }
+        } finally {
+            deleteQuietly(newCert);
+            deleteQuietly(newKey);
+            if (Files.exists(keyPath)) deleteQuietly(oldKey); // else it is the only one left
+        }
 
         return new Result(certPath.toAbsolutePath(), keyPath.toAbsolutePath());
+    }
+
+    private static void deleteQuietly(Path file) {
+        try {
+            Files.deleteIfExists(file);
+        } catch (IOException e) {
+            logger.warn("{} cannot be deleted: {}", file, e.toString());
+        }
+    }
+
+    // A temporary file is its owner's only; the certificate is there to be handed out.
+    private static void publicToAll(Path file) {
+        try {
+            Files.setPosixFilePermissions(file, PosixFilePermissions.fromString("rw-r--r--"));
+        } catch (UnsupportedOperationException ignored) {
+        } catch (IOException e) {
+            logger.debug("{}: {}", file, e.toString());
+        }
     }
 
     // Mirrors tricatch.oe.hub.config.AppHome.restrictToOwner: best-effort owner-only permissions
