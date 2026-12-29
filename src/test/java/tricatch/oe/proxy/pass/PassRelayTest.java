@@ -289,6 +289,45 @@ class PassRelayTest {
     }
 
     @Test
+    void theQuery_hasNoPartInChoosingALocation() throws Exception {
+        route("""
+                virtual:
+                  - domain: relay.test
+                    location:
+                      - host: http://127.0.0.1:%d
+                        path: [ /login, /api/*, "/**/*.js" ]
+                      - host: http://127.0.0.1:%d
+                        path: [ /** ]
+                """.formatted(proxy.http(always("named")), proxy.http(always("rest"))));
+        try (Client client = proxy.client("relay.test")) {
+            for (String path : List.of("/login", "/login?next=1", "/api/x?u=/a/b", "/s/app.js?v=1")) {
+                assertThat(client.get("relay.test", path).body()).as(path).isEqualTo("named");
+            }
+            for (String path : List.of("/other?/login", "/api/x/y?z", "/?a.js")) {
+                assertThat(client.get("relay.test", path).body()).as(path).isEqualTo("rest");
+            }
+        }
+    }
+
+    @Test
+    void aBackendThatIsThisProxy_is502InsteadOfALoop() throws Exception {
+        for (String host : List.of("127.0.0.1", "localhost")) {
+            route("""
+                    virtual:
+                      - domain: relay.test
+                        location:
+                          - host: https://%s:%d
+                            path: [ /** ]
+                    """.formatted(host, proxy.port));
+            try (Client client = proxy.client("relay.test")) {
+                Response response = client.get("relay.test", "/");
+                assertThat(response.status()).isEqualTo("HTTP/1.1 502 Bad Gateway");
+                assertThat(response.body()).contains("leads back to this proxy");
+            }
+        }
+    }
+
+    @Test
     void aHostWithTheDefaultPortOrInAnotherCase_findsItsVhost() throws Exception {
         routeAll(proxy.http(always("ok")));
 

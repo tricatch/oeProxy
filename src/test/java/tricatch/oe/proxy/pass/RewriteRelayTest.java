@@ -17,7 +17,10 @@ import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.List;
+import java.util.concurrent.BlockingQueue;
 import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.concurrent.LinkedBlockingQueue;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicReference;
 
 import static org.assertj.core.api.Assertions.assertThat;
@@ -94,6 +97,57 @@ class RewriteRelayTest {
             client.send("GET /web HTTP/1.1\r\nHost: " + HOST + "\r\nCookie: s=1\r\n\r\n");
             assertThat(client.read().body()).isEqualTo("ok");
             assertThat(seen.get()).contains("Cookie: s=1").doesNotContain("X-Debug");
+        }
+    }
+
+    @Test
+    void anUploadCutShort_isNotPassedOnAsAWholeRequest() throws Exception {
+        for (String framing : List.of("Content-Length: 100\r\n\r\ndelete a,b", "Transfer-Encoding: chunked\r\n\r\na\r\ndelete a,b\r\n")) {
+            BlockingQueue<String> seen = new LinkedBlockingQueue<>();
+            routeAll(proxy.http((in, out, socket) -> seen.add(new String(in.readAllBytes(), StandardCharsets.ISO_8859_1))));
+            rules("""
+                    - match: { host: HOST }
+                      request: { body: { replace: [ { find: "a,b", with: "a" } ] } }
+                    """);
+            try (Client client = proxy.client(HOST)) {
+                client.send("POST /p HTTP/1.1\r\nHost: " + HOST + "\r\n" + framing);
+            }
+            // The framing as received, so the backend can tell that the rest is missing.
+            assertThat(seen.poll(5, TimeUnit.SECONDS)).endsWith(framing);
+        }
+    }
+
+    @Test
+    void aResponseCutShort_isNotPassedOnAsAWholeOne() throws Exception {
+        routeAll(proxy.http((in, out, socket) -> {
+            head(in);
+            out.write("HTTP/1.1 200 OK\r\nContent-Length: 100\r\n\r\nhalf".getBytes(StandardCharsets.ISO_8859_1));
+            out.flush();
+        }));
+        rules("""
+                - match: { host: HOST }
+                  response: { body: { replace: [ { find: "half", with: "all" } ] } }
+                """);
+        try (Client client = proxy.client(HOST)) {
+            Response response = client.get(HOST, "/");
+            assertThat(response.headers()).contains("Content-Length: 100");
+            assertThat(response.body()).isEqualTo("half");
+        }
+    }
+
+    @Test
+    void aBodyDelimitedByClose_isStillEdited() throws Exception {
+        routeAll(proxy.http((in, out, socket) -> {
+            head(in);
+            out.write("HTTP/1.1 200 OK\r\n\r\nhalf".getBytes(StandardCharsets.ISO_8859_1));
+            out.flush();
+        }));
+        rules("""
+                - match: { host: HOST }
+                  response: { body: { replace: [ { find: "half", with: "all" } ] } }
+                """);
+        try (Client client = proxy.client(HOST)) {
+            assertThat(client.get(HOST, "/").body()).isEqualTo("all");
         }
     }
 

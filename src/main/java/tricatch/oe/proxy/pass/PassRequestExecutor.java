@@ -724,8 +724,12 @@ public class PassRequestExecutor implements Stopable {
 
         VirtualPath virtualPath = null;
 
+        // A location names a path; the query has no part in choosing one.
+        int query = uri.indexOf('?');
+        String path = query < 0 ? uri : uri.substring(0, query);
+
         for (VirtualPath vu : urls) {
-            boolean matched = PATH_MATCHER.isMatch(vu.getPath(), uri);
+            boolean matched = PATH_MATCHER.isMatch(vu.getPath(), path);
 
             if (matched) {
                 virtualPath = vu;
@@ -807,6 +811,13 @@ public class PassRequestExecutor implements Stopable {
         }
 
         URL target = virtualPath.getTarget();
+
+        // The request would come back with the same Host, match the same location and connect here
+        // again, without end. Behind a proxy the address is not known (nor looked up) here.
+        if (proxy == null && DefaultRouting.isThisProxy(new InetSocketAddress(target.getHost(), portOf(target)))) {
+            throw new BadGatewayException(rid, vhost, target, virtualPath.getPath(),
+                    new IOException("Backend " + target.getHost() + ":" + portOf(target) + " leads back to this proxy"));
+        }
 
         try {
             if( "https".equals(target.getProtocol()) ){

@@ -165,7 +165,7 @@ public final class RewriteRules {
     public static final String N_BODY_BINARY = "body.binary";
     /** A replacement puts in a character the body's charset does not have: it was sent as it was. */
     public static final String N_BODY_CHARSET = "body.charset";
-    /** The body to edit ended before its chunked framing did: it was sent as it was. */
+    /** The body to edit ended before its framing (length or chunks) said: what came was sent as it was. */
     public static final String N_BODY_READ = "body.read";
 
     private static final Pattern DOMAIN = Pattern.compile(

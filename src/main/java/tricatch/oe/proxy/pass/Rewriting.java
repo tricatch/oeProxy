@@ -391,6 +391,16 @@ final class Rewriting {
                 return connection;
             }
             byte[] raw = capture.bytes();
+            // Cut short (only a body delimited by the close itself ends that way): with a
+            // Content-Length of its own, the part that came would pass for the whole message.
+            if (connection == HttpStream.Connection.CLOSE && stream != HttpStream.UNTIL_CLOSE) {
+                note = RewriteRules.N_BODY_READ;
+                writeHeaders(out);
+                out.write(raw, 0, raw.length);
+                out.flush();
+                if (stream == HttpStream.CONTENT_LENGTH) bodyEvent(raw);
+                return connection;
+            }
             byte[] body = null;
             try {
                 body = stream == HttpStream.CHUNKED ? dechunk(raw) : raw;
