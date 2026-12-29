@@ -77,6 +77,23 @@ public class HeaderLines extends ArrayList<ByteBuffer> {
     }
     
     /**
+     * The values of all lines of this header, joined by commas as RFC 9110 5.3 has it, or null
+     * @param headerNameBytes header name as byte array
+     */
+    private String getHeaderValuesAsString(byte[] headerNameBytes) {
+        String values = null;
+        for (int i = 1; i < size(); i++) {
+            ByteBuffer headerBuffer = get(i);
+            int colonIndex = startsWithIgnoreCase(headerBuffer.getBuffer(), headerBuffer.getLength(), headerNameBytes);
+            if (colonIndex >= 0 && colonIndex < headerBuffer.getLength() - 1) {
+                String value = trimHeaderValueAsString(headerBuffer.getBuffer(), headerBuffer.getLength(), colonIndex + 1);
+                values = values == null ? value : values + ", " + value;
+            }
+        }
+        return values;
+    }
+
+    /**
      * Get header value as integer by name using byte array
      * @param headerNameBytes header name as byte array
      * @return header value as integer, or null if not found or not a number
@@ -117,6 +134,15 @@ public class HeaderLines extends ArrayList<ByteBuffer> {
      */
     public boolean hasHeader(byte[] headerNameBytes) {
         return findHeaderLine(headerNameBytes) != null;
+    }
+
+    /** How many lines this header has. */
+    public int countHeaders(byte[] headerNameBytes) {
+        int count = 0;
+        for (int i = 1; i < size(); i++) {
+            if (startsWithIgnoreCase(get(i).getBuffer(), get(i).getLength(), headerNameBytes) >= 0) count++;
+        }
+        return count;
     }
 
     /**
@@ -523,7 +549,7 @@ public class HeaderLines extends ArrayList<ByteBuffer> {
         String host = getHeaderValueAsString(HTTP.HEADER.HOST);
         
         // Extract connection from headers
-        String connection = getHeaderValueAsString(HTTP.HEADER.CONNECTION);
+        String connection = getHeaderValuesAsString(HTTP.HEADER.CONNECTION);
         
         // Extract content length from headers
         Long contentLength = getHeaderValueAsLong(HTTP.HEADER.CONTENT_LENGTH);
@@ -735,7 +761,7 @@ public class HeaderLines extends ArrayList<ByteBuffer> {
     private HttpStream determineRequestBodyStreamType() {
         // Check for WebSocket upgrade
         String upgrade = getHeaderValueAsString(HTTP.HEADER.UPGRADE);
-        String connection = getHeaderValueAsString(HTTP.HEADER.CONNECTION);
+        String connection = getHeaderValuesAsString(HTTP.HEADER.CONNECTION);
         if (upgrade != null && connection != null &&
             "websocket".equalsIgnoreCase(upgrade) &&
             containsIgnoreCase(connection, "upgrade")) {
@@ -854,7 +880,7 @@ public class HeaderLines extends ArrayList<ByteBuffer> {
         validateFraming();
 
         // Extract connection from headers
-        String connection = getHeaderValueAsString(HTTP.HEADER.CONNECTION);
+        String connection = getHeaderValuesAsString(HTTP.HEADER.CONNECTION);
 
         // Extract content length from headers
         Long contentLength = getHeaderValueAsLong(HTTP.HEADER.CONTENT_LENGTH);
@@ -875,7 +901,7 @@ public class HeaderLines extends ArrayList<ByteBuffer> {
         // Check for WebSocket upgrade (101 Switching Protocols)
         if (statusCode == 101) {
             String upgrade = getHeaderValueAsString(HTTP.HEADER.UPGRADE);
-            String connection = getHeaderValueAsString(HTTP.HEADER.CONNECTION);
+            String connection = getHeaderValuesAsString(HTTP.HEADER.CONNECTION);
             if (upgrade != null && connection != null &&
                 "websocket".equalsIgnoreCase(upgrade) &&
                 containsIgnoreCase(connection, "upgrade")) {

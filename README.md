@@ -96,7 +96,7 @@ ReverseProxyServer.setDefaultRouteResolver(null);         // 해제
 - **루프백 클라이언트만** 쓸 수 있습니다. 그 밖의 주소에서 온 요청은 resolver가 없을 때와 같이 404 또는
   503을 받습니다.
 - **Host와 SNI가 같아야** 합니다. 다르면 421입니다. keep-alive 연결의 요청마다 검사합니다.
-- CONNECT 메서드, 절대 URL 형식의 요청 대상, 여러 개의 Host 헤더는 400입니다.
+- CONNECT 메서드와 절대 URL 형식의 요청 대상은 400입니다. 여러 개의 Host 헤더는 vhost로 가는 요청에서도 400입니다.
 - **목적지가 이 프록시 자신이면** 404입니다.
 - **업스트림 인증서는 항상 검증**합니다. `trustInternalCertEnabled`는 적용되지 않으며, 신뢰 저장소는
   JVM의 cacerts입니다. 자체 서명 서버는 502가 되므로 vhost로 등록해서 쓰십시오.
@@ -281,6 +281,21 @@ ReverseProxyServer.setRewriteRules(null);                     // 규칙 해제
 - 프록시가 만든 오류 응답도 HEAD 요청에는 본문을 보내지 않습니다.
 - 204·304를 본문이 있는 상태로 바꾸는 규칙에서 클라이언트가 오지 않을 본문을 기다리던 경우를 고쳤습니다.
 - 규칙이 `Content-Encoding`을 지워도 `replace`는 받은 압축 방식으로 풀어 적용합니다.
+- 고치지 않고 받은 그대로 보내는 본문은 `ETag`, `Last-Modified`, `Content-Encoding`도 받은 그대로이고, 모니터에도
+  본문 이벤트가 나옵니다.
+- 규칙의 `text`는 응답(또는 요청)의 `Content-Type`이 정한 charset으로 보냅니다. 그 charset에 없는 글자가 있으면
+  UTF-8로 보내고 헤더의 charset도 `utf-8`로 바꿉니다. 전에는 항상 UTF-8이어서 EUC-KR 페이지에서 깨졌습니다.
+- 규칙이 `Content-Type`의 charset을 바꾸면 `replace`는 받은 charset으로 읽어 새 charset으로 보냅니다. 새 `Content-Type`에 charset이 없으면 받은 charset
+  그대로 보냅니다.
+- URL을 바꾸는 규칙이 UTF-8이 아닌 바이트를 망가뜨리지 않고 퍼센트 인코딩합니다.
+- Host 헤더가 여러 개인 요청은 vhost로 가더라도 400입니다.
+- 여러 줄로 나뉜 `Connection` 헤더를 하나로 읽습니다. 전에는 이런 WebSocket 요청이 502였습니다.
+- 업로드를 읽다 멈춘 백엔드나 읽기를 멈춘 클라이언트와의 연결이 남지 않습니다.
+- `/api/*`와 `/api/*/`를 다른 백엔드로 적으면 `/api/users`가 `/api/*`의 백엔드로 갑니다.
+- 연결 하나를 처리하다 `Error`가 나도 리스너가 끝나지 않습니다.
+- RSA가 아닌 CA(EC, Ed25519 등)이면 `startSslPassServer()`가 `ConfigException`을 던집니다. 전에는 시작은 되고 모든
+  핸드셰이크가 실패했습니다.
+- CA 이름에 쉼표 같은 특수문자를 쓸 수 있습니다.
 - 소비자에서 `OutOfMemoryError` 같은 `Error`가 나도 모니터의 작업 스레드가 줄지 않습니다.
 - `setVirtualHosts`에 빈 YAML을 주면 라우팅 테이블을 비웁니다. 전에는 `NullPointerException`이었습니다.
 - `removeEventConsumer`가 같은 채널에 나중에 등록한 소비자를 지우지 않습니다.

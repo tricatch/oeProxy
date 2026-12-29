@@ -57,7 +57,7 @@ public class CaGenerator {
 
         CertificateKeyPair rootCert;
         try {
-            rootCert = new RootCertificateCreator().generateRootCertificate(caName);
+            rootCert = new RootCertificateCreator().generateRootCertificate(escaped(caName));
         } catch (Exception e) {
             // GotpacheCertException wraps checked crypto-provider failures; surface as IOException
             // so callers only need to handle the two exception types documented above.
@@ -69,6 +69,7 @@ public class CaGenerator {
         Path newCert = Files.createTempFile(outDir, "ca", ".cer.new");
         Path newKey = Files.createTempFile(outDir, "ca", ".pfx.new");
         Path oldKey = outDir.resolve(newKey.getFileName().toString().replace(".new", ".old"));
+        boolean onlyCopy = false; // of the old key
         try {
             KeyTool keyTool = new KeyTool();
             keyTool.writeCertificate(rootCert.getCertificate(), outDir.toString(), newCert.getFileName().toString());
@@ -78,22 +79,51 @@ public class CaGenerator {
             publicToAll(newCert);
 
             boolean replaces = Files.exists(keyPath);
-            if (replaces) Files.move(keyPath, oldKey);
+            if (replaces) {
+                move(keyPath, oldKey);
+                onlyCopy = true;
+            }
             try {
-                Files.move(newKey, keyPath);
-                Files.move(newCert, certPath, StandardCopyOption.REPLACE_EXISTING);
+                move(newKey, keyPath);
+                move(newCert, certPath);
             } catch (IOException e) {
-                if (replaces) Files.move(oldKey, keyPath, StandardCopyOption.REPLACE_EXISTING);
-                else Files.deleteIfExists(keyPath);
+                try {
+                    if (replaces) move(oldKey, keyPath);
+                    else Files.deleteIfExists(keyPath);
+                } catch (IOException again) {
+                    e.addSuppressed(again);
+                    if (!replaces) throw e;
+                    throw new IOException("failed to replace the CA (" + e + "), nor could the old key be put back: rename "
+                            + oldKey.toAbsolutePath() + " to " + KEY_FILE, e);
+                }
+                onlyCopy = false;
                 throw e;
             }
+            onlyCopy = false;
         } finally {
             deleteQuietly(newCert);
             deleteQuietly(newKey);
-            if (Files.exists(keyPath)) deleteQuietly(oldKey); // else it is the only one left
+            if (!onlyCopy) deleteQuietly(oldKey);
         }
 
         return new Result(certPath.toAbsolutePath(), keyPath.toAbsolutePath());
+    }
+
+    /** Replaces {@code to}. Overridden by a test. */
+    void move(Path from, Path to) throws IOException {
+        Files.move(from, to, StandardCopyOption.REPLACE_EXISTING);
+    }
+
+    /** {@code name} as a value in a distinguished name, which RootCertificateCreator puts it into as it is. */
+    private static String escaped(String name) {
+        StringBuilder b = new StringBuilder();
+        for (int i = 0; i < name.length(); i++) {
+            char c = name.charAt(i);
+            boolean edge = i == 0 || i == name.length() - 1;
+            if (",+=\"\\<>;".indexOf(c) >= 0 || (c == '#' && i == 0) || (c == ' ' && edge)) b.append('\\');
+            b.append(c);
+        }
+        return b.toString();
     }
 
     private static void deleteQuietly(Path file) {

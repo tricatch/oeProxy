@@ -60,6 +60,7 @@ public class PassResponseExecutor implements Stopable {
         int bytesRead;
         boolean responseHeaderSent = false;
         boolean untilClose = false;
+        boolean failed = false;
 
         try {
 
@@ -216,6 +217,7 @@ public class PassResponseExecutor implements Stopable {
             }
 
         } catch (RewriteFailedException e) {
+            failed = true;
             // Before anything of the response went to the client; the connections end here.
             logger.warn("{}, {}", this.rid, e.getMessage());
             if (!isCurrentGeneration() || !passRequestExecutor.claimErrorResponse()) return;
@@ -228,11 +230,13 @@ public class PassResponseExecutor implements Stopable {
         } catch (SocketTimeoutException e) {
             // Not sent again when it was sent: the upstream may be working on it.
             if (endIfNoRequestIsWaiting() || leavesToReplace(false)) return;
+            failed = true;
             logger.error(this.passRequestExecutor.getUid() + ", " + e.getMessage());
             if (!responseHeaderSent) writeGatewayTimeoutIfPossible();
             else if (untilClose) passRequestExecutor.abortClient();
         } catch (SocketException e){
             if (endIfNoRequestIsWaiting() || leavesToReplace(true) || isBeingStopped(e)) return;
+            failed = true;
             if (responseHeaderSent) {
                 // Usually the client left in the middle of the body.
                 logger.debug("{}, relay ended: {}", this.passRequestExecutor.getUid(), e.getMessage());
@@ -247,10 +251,12 @@ public class PassResponseExecutor implements Stopable {
             else if (untilClose) passRequestExecutor.abortClient();
         } catch (IOException e) {
             if (endIfNoRequestIsWaiting() || leavesToReplace(true) || isBeingStopped(e)) return;
+            failed = true;
             logger.error( this.passRequestExecutor.getUid() + ", " + e.getMessage(), e);
             if (!responseHeaderSent) writeBadGatewayIfPossible(e);
             else if (untilClose) passRequestExecutor.abortClient();
         } catch (IllegalArgumentException e) {
+            failed = true;
             // Malformed response line, or ambiguous Content-Length/Transfer-Encoding framing
             // rejected by HeaderLines.validateFraming() to prevent response smuggling.
             logger.warn("{}, Rejected malformed/ambiguous response: {}", this.passRequestExecutor.getUid(), e.getMessage());
@@ -267,6 +273,8 @@ public class PassResponseExecutor implements Stopable {
             if (!replaced && isCurrentGeneration()) {
                 passRequestExecutor.setStop(true);
                 LockSupport.unpark(this.passRequestExecutor.getThread());
+                // The request may still be being sent, to an upstream that has stopped reading it.
+                if (failed) passRequestExecutor.abortUpstream();
             }
         }
 

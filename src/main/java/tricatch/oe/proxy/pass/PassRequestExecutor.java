@@ -551,6 +551,10 @@ public class PassRequestExecutor implements Stopable {
                 this.currentMethod = httpRequest.getMethod();
                 this.webSocketRequest = HttpStream.WEBSOCKET == httpRequest.getHttpStream();
 
+                // A backend may take the other one (RFC 9112 3.2 wants a 400 too). Not a part of the
+                // parsing, whose failure leaves no way to read the body before the connection ends.
+                if (requestHeaders.countHeaders(HTTP.HEADER.HOST) > 1) throw new IllegalArgumentException("More than one Host header");
+
                 if (logger.isDebugEnabled()) {
                     logger.debug("{}, {}, Request Headers\n{}"
                             , rid
@@ -957,9 +961,8 @@ public class PassRequestExecutor implements Stopable {
         closeQuietly(serverOut, "serverOut");
         closeQuietly(serverSocket, "serverSocket");
 
-        closeQuietly(clientIn, "clientIn");
-        closeQuietly(clientOut, "clientOut");
-        closeQuietly(clientSocket, "clientSocket");
+        // As long as the client may be silent: it may still be taking the end of a long response.
+        closeClient(this.readTimeout, clientIn, clientOut, clientSocket);
 
         serverIn = null;
         serverOut = null;
@@ -968,6 +971,38 @@ public class PassRequestExecutor implements Stopable {
         clientIn = null;
         clientOut = null;
         clientSocket = null;
+    }
+
+    /**
+     * Closes the client's connection properly, or without its TLS end when that takes longer than
+     * {@code millis}: closing waits for a write in progress, and that for a client that may never read.
+     */
+    private void closeClient(long millis, Closeable... resources) {
+        Thread closing = Thread.ofVirtual().start(() -> {
+            for (Closeable resource : resources) closeQuietly(resource, "client");
+        });
+        try {
+            closing.join(millis);
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+        }
+        closeQuietly(this.clientConnection, "clientConnection"); // ends a write in progress
+    }
+
+    /**
+     * Closes the upstream connection without waiting, which also ends a request still being sent to
+     * it. Closing a TLS socket properly waits for a write in progress, and that for a peer that may
+     * never read; with a linger time of 0 it does not.
+     */
+    void abortUpstream() {
+        Socket server = this.serverSocket;
+        if (server == null) return;
+        try {
+            server.setSoLinger(true, 0);
+        } catch (SocketException e) {
+            logger.debug("{}, {}", uid, e.getMessage()); // closed already
+        }
+        closeQuietly(server, "serverSocket");
     }
 
     /** Connects to the target of {@code httpRequest}, in place of the current upstream connection if any. */
@@ -1179,27 +1214,9 @@ public class PassRequestExecutor implements Stopable {
     public void stop() {
         this.stop = true;
         LockSupport.unpark(this.thisThread);
-        // Closing a TLS socket waits for a write in progress, and that for a peer that may never read.
-        // With a linger time of 0 it does not wait (nor end properly, which matters to the client only).
-        Socket server = this.serverSocket;
-        if (server != null) {
-            try {
-                server.setSoLinger(true, 0);
-            } catch (SocketException e) {
-                logger.debug("{}, {}", uid, e.getMessage()); // closed already
-            }
-            closeQuietly(server, "serverSocket");
-        }
+        abortUpstream();
         Socket client = this.clientSocket;
-        Thread.ofVirtual().start(() -> {
-            Thread closing = Thread.ofVirtual().start(() -> closeQuietly(client, "clientSocket"));
-            try {
-                closing.join(STOP_CLOSE_MS);
-            } catch (InterruptedException e) {
-                Thread.currentThread().interrupt();
-            }
-            closeQuietly(this.clientConnection, "clientConnection"); // ends a write in progress
-        });
+        Thread.ofVirtual().start(() -> closeClient(STOP_CLOSE_MS, client));
     }
 
     @Override

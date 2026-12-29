@@ -36,6 +36,7 @@ class VirtualHostUtilTest {
     @CsvSource({
             "/api/*, /api/**", "/*, /**", "/api/v1, /api/v?", "/api/v?, /api/v*", "/api/*.js, /api/*", "/api/*.js, /api/**",
             "/api/v1/**, /api/**", "/api/*/edit, /api/**", "/static/**, /**/*.js", "/**/*.js, /**", "/a, /a*", "/api, /api/", "/api/, /api?", "/api/v1, /api",
+            "/api/*, /api/*/", "/api/**/, /api/**", "/api/v1/*, /api/*",
     })
     void theMoreSpecificPathComesFirst(String specific, String wide) throws Exception {
         for (String[] paths : new String[][]{{specific, wide}, {wide, specific}}) {

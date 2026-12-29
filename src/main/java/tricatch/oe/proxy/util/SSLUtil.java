@@ -70,6 +70,10 @@ public class SSLUtil {
             }
 
             // Else the start goes well and every handshake fails.
+            if (!"RSA".equals(rootCertificate.getPublicKey().getAlgorithm()) || !"RSA".equals(rootPrivateKey.getAlgorithm())) {
+                throw new ConfigException("the CA has to have an RSA key: " + ca.getCert() + " has "
+                        + rootCertificate.getPublicKey().getAlgorithm() + ", " + ca.getPriKey() + " " + rootPrivateKey.getAlgorithm());
+            }
             if (rootCertificate.getPublicKey() instanceof RSAPublicKey certKey && rootPrivateKey instanceof RSAPrivateKey key
                     && !certKey.getModulus().equals(key.getModulus())) {
                 throw new ConfigException("the CA certificate " + ca.getCert() + " and the private key " + ca.getPriKey() + " do not belong together");

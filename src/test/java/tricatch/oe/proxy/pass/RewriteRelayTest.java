@@ -1339,4 +1339,217 @@ class RewriteRelayTest {
             assertThat(head(client.in)).contains("Content-Length: 5000", "gzip");
         }
     }
+
+    private static final java.nio.charset.Charset EUC_KR = java.nio.charset.Charset.forName("EUC-KR");
+
+    /** A keep-alive backend that answers with these headers and bytes, picked by the request line's path. */
+    private static Backend bytes(java.util.Map<String, Object[]> answers) {
+        return (in, out, socket) -> {
+            for (String head; !(head = head(in)).isEmpty(); ) {
+                Object[] answer = answers.get(head.split(" ")[1]);
+                byte[] body = (byte[]) answer[1];
+                out.write(("HTTP/1.1 200 OK\r\n" + answer[0] + "Content-Length: " + body.length + "\r\n\r\n").getBytes(StandardCharsets.ISO_8859_1));
+                out.write(body);
+                out.flush();
+            }
+        };
+    }
+
+    /** The body's bytes; {@code head} gets the headers. */
+    private static byte[] getBytes(Client client, String path, StringBuilder head) throws Exception {
+        client.send("GET " + path + " HTTP/1.1\r\nHost: " + HOST + "\r\n\r\n");
+        head.setLength(0);
+        head.append(head(client.in));
+        return client.in.readNBytes(contentLength(head.toString()));
+    }
+
+    @Test
+    void aBodyThatIsNotEdited_keepsItsValidators() throws Exception {
+        String tag = "ETag: x\r\nLast-Modified: y\r\n";
+        byte[] up = "up".getBytes(StandardCharsets.UTF_8);
+        routeAll(proxy.http(bytes(java.util.Map.of(
+                "/binary", new Object[]{tag, new byte[]{0, 1, 2}},
+                "/br", new Object[]{tag + "Content-Encoding: br\r\n", up},
+                "/events", new Object[]{tag + "Content-Type: text/event-stream\r\n", up},
+                "/text", new Object[]{tag, up},
+                "/own", new Object[]{tag, up}))));
+        rules("""
+                - match: { host: HOST }
+                  response: { body: { replace: [ { find: up, with: down } ] } }
+                - match: { host: HOST, path: /own }
+                  response: { header: [ "ETag: mine" ] }
+                """);
+        try (Client client = proxy.client(HOST)) {
+            StringBuilder head = new StringBuilder();
+            for (String path : List.of("/binary", "/br", "/events")) {
+                getBytes(client, path, head);
+                assertThat(head).as(path).contains("ETag: x", "Last-Modified: y", "Cache-Control: no-store");
+            }
+            assertThat(getBytes(client, "/text", head)).asString().isEqualTo("down");
+            assertThat(head).doesNotContain("ETag", "Last-Modified");
+            getBytes(client, "/own", head);
+            assertThat(head).contains("ETag: mine").doesNotContain("Last-Modified");
+        }
+    }
+
+    @Test
+    void aTextBody_isSentInTheCharsetOfItsContentType() throws Exception {
+        byte[] up = "upstream".getBytes(StandardCharsets.UTF_8);
+        routeAll(proxy.http(bytes(java.util.Map.of(
+                "/kr", new Object[]{"Content-Type: text/html; charset=EUC-KR\r\n", up},
+                "/emoji", new Object[]{"Content-Type: text/html; charset=EUC-KR\r\n", up},
+                "/none", new Object[]{"Content-Type: text/html\r\n", up}))));
+        rules("""
+                - match: { host: HOST, path: /kr }
+                  response: { body: { text: "점검 중", replace: [ { find: 점검, with: 공사 } ] } }
+                - match: { host: HOST, path: /emoji }
+                  response: { body: { text: "점검 \uD83D\uDE00" } }
+                - match: { host: HOST, path: /none }
+                  response: { body: { text: "점검 중" } }
+                - match: { host: HOST, path: /mock }
+                  response: { mock: true, header: [ "Content-Type: text/plain; charset=EUC-KR" ], body: { text: "점검 중" } }
+                """);
+        try (Client client = proxy.client(HOST)) {
+            StringBuilder head = new StringBuilder();
+            assertThat(new String(getBytes(client, "/kr", head), EUC_KR)).isEqualTo("공사 중");
+            assertThat(head).contains("charset=EUC-KR");
+            // It has no such character: the header follows the text then.
+            assertThat(new String(getBytes(client, "/emoji", head), StandardCharsets.UTF_8)).isEqualTo("점검 \uD83D\uDE00");
+            assertThat(head).contains("Content-Type: text/html; charset=utf-8").doesNotContain("EUC-KR");
+            assertThat(new String(getBytes(client, "/none", head), StandardCharsets.UTF_8)).isEqualTo("점검 중");
+            assertThat(head).contains("Content-Type: text/html\r\n");
+            assertThat(new String(getBytes(client, "/mock", head), EUC_KR)).isEqualTo("점검 중");
+        }
+    }
+
+    @Test
+    void aBodyIsReadInTheCharsetItCameIn_whenTheRuleChangesThat() throws Exception {
+        byte[] korean = "한글 본문".getBytes(EUC_KR);
+        routeAll(proxy.http(bytes(java.util.Map.of(
+                "/changed", new Object[]{"Content-Type: text/plain; charset=EUC-KR\r\n", korean},
+                "/corrected", new Object[]{"Content-Type: text/plain\r\n", korean},
+                "/wrong", new Object[]{"Content-Type: text/plain; charset=ISO-8859-1\r\n", korean},
+                "/unnamed", new Object[]{"Content-Type: text/plain; charset=EUC-KR\r\n", korean},
+                "/latin", new Object[]{"Content-Type: text/plain; charset=utf-8\r\n", "caf\u00e9".getBytes(StandardCharsets.UTF_8)}))));
+        rules("""
+                - match: { host: HOST, path: /changed }
+                  response: { header: [ "Content-Type: text/html; charset=utf-8" ], body: { replace: [ { find: 본문, with: 내용 } ] } }
+                - match: { host: HOST, path: /corrected }
+                  response: { header: [ "Content-Type: text/html; charset=EUC-KR" ], body: { replace: [ { find: 본문, with: 내용 } ] } }
+                - match: { host: HOST, path: /wrong }
+                  response: { header: [ "Content-Type: text/html; charset=EUC-KR" ], body: { replace: [ { find: 본문, with: 내용 } ] } }
+                - match: { host: HOST, path: /unnamed }
+                  response: { header: [ "Content-Type: text/html" ], body: { replace: [ { find: 본문, with: 내용 } ] } }
+                - match: { host: HOST, path: /latin }
+                  response: { header: [ "Content-Type: text/html; charset=ISO-8859-1" ], body: { replace: [ { find: caf\u00e9, with: \u00e9t\u00e9 } ] } }
+                """);
+        try (Client client = proxy.client(HOST)) {
+            StringBuilder head = new StringBuilder();
+            assertThat(new String(getBytes(client, "/changed", head), StandardCharsets.UTF_8)).isEqualTo("한글 내용");
+            for (String path : List.of("/corrected", "/wrong", "/unnamed")) {
+                assertThat(new String(getBytes(client, path, head), EUC_KR)).as(path).isEqualTo("한글 내용");
+            }
+            assertThat(new String(getBytes(client, "/latin", head), StandardCharsets.ISO_8859_1)).isEqualTo("\u00e9t\u00e9");
+        }
+    }
+
+    @Test
+    void aBodySentAsReceived_keepsItsEncoding_thoughTheRuleRemovesIt() throws Exception {
+        java.io.ByteArrayOutputStream zipped = new java.io.ByteArrayOutputStream();
+        try (OutputStream gzip = new java.util.zip.GZIPOutputStream(zipped)) {
+            gzip.write("한글".getBytes(EUC_KR)); // not UTF-8, and the headers do not say so
+        }
+        byte[] body = zipped.toByteArray();
+        routeAll(proxy.http(bytes(java.util.Map.of(
+                "/gzip", new Object[]{"Content-Encoding: gzip\r\n", body},
+                "/br", new Object[]{"Content-Encoding: br\r\n", body},
+                "/events", new Object[]{"Content-Encoding: gzip\r\nContent-Type: text/event-stream\r\n", body}))));
+        rules("""
+                - match: { host: HOST }
+                  response: { header: [ "--Content-Encoding" ], body: { replace: [ { find: up, with: down } ] } }
+                """);
+        try (Client client = proxy.client(HOST)) {
+            StringBuilder head = new StringBuilder();
+            for (String path : List.of("/gzip", "/br", "/events")) {
+                assertThat(getBytes(client, path, head)).as(path).isEqualTo(body);
+                assertThat(head).as(path).contains("Content-Encoding: " + (path.equals("/br") ? "br" : "gzip"));
+            }
+        }
+    }
+
+    @Test
+    void aBodyThatIsNotEdited_isShownInTheMonitorToo() throws Exception {
+        routeAll(proxy.http((in, out, socket) -> {
+            String head = head(in);
+            if (head.startsWith("GET /br")) {
+                reply(out, "Content-Encoding: br\r\n", "squeezed");
+            } else if (head.startsWith("GET /none")) {
+                reply(out, "dropped");
+            } else {
+                out.write("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n".getBytes(StandardCharsets.ISO_8859_1));
+                if (head.startsWith("GET /cut")) {
+                    out.write("4\r\npart\r\n9\r\nial".getBytes(StandardCharsets.ISO_8859_1));
+                } else {
+                    byte[] block = new byte[1 << 20];
+                    for (int i = 0; i < 21; i++) {
+                        out.write("100000\r\n".getBytes(StandardCharsets.ISO_8859_1));
+                        out.write(block);
+                        out.write("\r\n".getBytes(StandardCharsets.ISO_8859_1));
+                    }
+                    out.write("0\r\n\r\n".getBytes(StandardCharsets.ISO_8859_1));
+                }
+                out.flush();
+            }
+        }));
+        rules("""
+                - match: { host: HOST }
+                  response: { body: { replace: [ { find: up, with: down } ] } }
+                - match: { host: HOST, path: /none }
+                  response: { status: 204 }
+                """);
+        for (String path : List.of("/br", "/none", "/cut", "/big")) {
+            List<HttpEvent> events = new CopyOnWriteArrayList<>();
+            HttpEventConsumer monitor = monitor(events);
+            HttpEventManager.getInstance().addEventConsumer(monitor);
+            try (Client client = proxy.client(HOST)) {
+                client.send("GET " + path + " HTTP/1.1\r\nHost: " + HOST + "\r\nConnection: close\r\n\r\n");
+                try {
+                    client.in.transferTo(OutputStream.nullOutputStream());
+                } catch (java.io.IOException e) {
+                    assertThat(path).isEqualTo("/cut");
+                }
+                awaitCount(events, HttpEventType.RES_BODY, 1);
+            } finally {
+                HttpEventManager.getInstance().removeEventConsumer(monitor);
+            }
+            assertThat(events).as(path).filteredOn(e -> e.getType() == HttpEventType.RES_BODY).hasSize(1);
+            String body = new String(first(events, HttpEventType.RES_BODY).getBody(), StandardCharsets.UTF_8);
+            switch (path) {
+                case "/br" -> assertThat(body).isEqualTo("squeezed");
+                case "/none" -> assertThat(body).isEmpty();
+                case "/cut" -> assertThat(body).isEqualTo("partial");
+                default -> assertThat(body).contains("exceeds");
+            }
+        }
+    }
+
+    @Test
+    void bytesThatAreNotUtf8_surviveAChangeOfTheUrl() throws Exception {
+        List<String> lines = new CopyOnWriteArrayList<>();
+        routeAll(proxy.http((in, out, socket) -> {
+            for (String head; !(head = head(in)).isEmpty(); ) {
+                lines.add(head.substring(0, head.indexOf("\r\n")));
+                reply(out, "ok");
+            }
+        }));
+        rules("""
+                - match: { host: HOST }
+                  request: { url: { replace: [ { find: debug=0, with: debug=1 } ] } }
+                """);
+        try (Client client = proxy.client(HOST)) {
+            client.get(HOST, "/search?q=\u00b0\u00a1&debug=0");
+            client.get(HOST, "/search?q=\u00b0\u00a1");
+        }
+        assertThat(lines).containsExactly("GET /search?q=%B0%A1&debug=1 HTTP/1.1", "GET /search?q=\u00b0\u00a1 HTTP/1.1");
+    }
 }

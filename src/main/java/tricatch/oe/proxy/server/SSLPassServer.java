@@ -80,7 +80,7 @@ public class SSLPassServer implements Runnable {
                 Socket socket;
                 try {
                     socket = svrSocket.accept();
-                } catch (Exception e) {
+                } catch (Exception | Error e) {
                     if (!running || svrSocket.isClosed()) break;
                     logger.error("errorSslPassServerAccept - " + e.getMessage(), e);
                     Thread.sleep(ACCEPT_RETRY_MS); // it may last, and accept() fails at once then
@@ -102,20 +102,21 @@ public class SSLPassServer implements Runnable {
                     SSLSocket sslSocket = (SSLSocket) sslSocketFactory.createSocket(socket, null, true); // server side
                     sslSocket.setEnabledProtocols(new String[] { "TLSv1.2", "TLSv1.3" });
                     VThreadExecutor.run(new PassRequestExecutor(sslSocket, socket, https.getConnectTimeout(), https.getReadTimeout()));
-                } catch (Exception e) {
+                } catch (Exception | Error e) {
+                    // An Error too (no memory left, say): it is this connection's, not the listener's.
                     logger.error("errorSslPassServerDispatch - " + e.getMessage(), e);
                     try { socket.close(); } catch (Exception ce) {}
                 }
             }
 
-        } catch (Exception e) {
+        } catch (Exception | Error e) {
             if( "Socket closed".equals(e.getMessage()) ) logger.error( "sslPassServer socket closed");
             else logger.error("errorSslPassServer - " + e.getMessage(), e);
         } finally {
+            this.runState = RunState.STOPPED;
             if( svrSocket!=null ) try{ svrSocket.close(); } catch (Exception e){}
         }
 
-        this.runState = RunState.STOPPED;
         logger.info("{} stopped...", clazzName);
     }
 }

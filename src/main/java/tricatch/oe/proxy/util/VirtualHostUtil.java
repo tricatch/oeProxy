@@ -80,16 +80,8 @@ public class VirtualHostUtil {
 
             Collections.sort(virtualPathListExact, virtualPathcomparator);
             Collections.sort(virtualPathListPattern, virtualPathcomparator);
-            // "/api/" also matches "/api" (see PathMatcher), so that one has to come before it.
-            for (int i = 0; i < virtualPathListExact.size(); i++) {
-                String path = virtualPathListExact.get(i).getPath();
-                if (!path.endsWith("/")) continue;
-                for (int j = i + 1; j < virtualPathListExact.size(); j++) {
-                    if (!path.equals(virtualPathListExact.get(j).getPath() + "/")) continue;
-                    virtualPathListExact.add(i++, virtualPathListExact.remove(j));
-                    break;
-                }
-            }
+            putBeforeTheirSlash(virtualPathListExact);
+            putBeforeTheirSlash(virtualPathListPattern);
 
             List<VirtualPath> virtualPathList = new ArrayList<>();
             virtualPathList.addAll(virtualPathListExact);
@@ -99,6 +91,20 @@ public class VirtualHostUtil {
         }
 
         return virtualHosts;
+    }
+
+    // "/api/" also matches "/api" (see PathMatcher), so that one has to come before it. Not "/api/**",
+    // which matches all that "/api/**/" does.
+    private static void putBeforeTheirSlash(List<VirtualPath> paths) {
+        for (int i = 0; i < paths.size(); i++) {
+            String path = paths.get(i).getPath();
+            if (!path.endsWith("/")) continue;
+            for (int j = i + 1; j < paths.size(); j++) {
+                if (!path.equals(paths.get(j).getPath() + "/") || path.endsWith("**/")) continue;
+                paths.add(i++, paths.remove(j));
+                break;
+            }
+        }
     }
 
     /** A path to be compared by: a wildcard is below every other character, the wider the lower. */

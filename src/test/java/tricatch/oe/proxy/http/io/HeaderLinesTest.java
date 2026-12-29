@@ -1,6 +1,7 @@
 package tricatch.oe.proxy.http.io;
 
 import org.junit.jupiter.api.Test;
+import tricatch.oe.proxy.http.HTTP;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatIllegalArgumentException;
@@ -310,5 +311,22 @@ class HeaderLinesTest {
             assertThat(response.getStatusCode()).isEqualTo(200);
             assertThat(response.getStatusMessage()).isEmpty();
         }
+    }
+
+    @Test
+    void theLinesOfAHeader_areCounted() {
+        assertThat(requestLines("GET / HTTP/1.1", "Host: a", "host: b").countHeaders(HTTP.HEADER.HOST)).isEqualTo(2);
+        assertThat(requestLines("GET / HTTP/1.1", "Host: a", "Host:").countHeaders(HTTP.HEADER.HOST)).isEqualTo(2);
+        assertThat(requestLines("GET / HTTP/1.1", "Host: a", "X-Host: b", "Hosts: c").countHeaders(HTTP.HEADER.HOST)).isEqualTo(1);
+    }
+
+    @Test
+    void aConnectionHeaderOnTwoLines_countsAsOne() {
+        assertThat(requestLines("GET / HTTP/1.1", "Host: a", "Connection: keep-alive", "Connection: Upgrade", "Upgrade: websocket")
+                .parseHttpRequest().getHttpStream()).isEqualTo(HttpStream.WEBSOCKET);
+        assertThat(responseLines("HTTP/1.1 101 Switching Protocols", "Connection: keep-alive", "Connection: Upgrade", "Upgrade: websocket")
+                .parseHttpResponse(false).getBodyStream()).isEqualTo(HttpStream.WEBSOCKET);
+        assertThat(responseLines("HTTP/1.1 200 OK", "Connection: x", "Connection: close", "Content-Length: 0")
+                .parseHttpResponse(false).shouldCloseConnection()).isTrue();
     }
 }

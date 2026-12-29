@@ -28,6 +28,12 @@ class MonitorBodyCollector {
         buffer.write(data, offset, length);
     }
 
+    /** For a body known to be too large without having been collected. */
+    void exceed() {
+        exceeded = true;
+        buffer.reset();
+    }
+
     byte[] toEventBody(HttpStream.Flow flow) {
         if (!exceeded) return buffer.toByteArray();
         String prefix = flow == HttpStream.Flow.REQ ? "Request" : "Response";

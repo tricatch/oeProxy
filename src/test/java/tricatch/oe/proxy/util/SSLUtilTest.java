@@ -36,4 +36,21 @@ class SSLUtilTest {
             Files.deleteIfExists(key);
         }
     }
+
+    @Test
+    void aCaThatIsNotRsa_isRefused(@org.junit.jupiter.api.io.TempDir Path dir) throws Exception {
+        Path store = dir.resolve("ec.p12");
+        Process made = new ProcessBuilder(Path.of(System.getProperty("java.home"), "bin", "keytool").toString(), "-genkeypair", "-keyalg", "EC",
+                "-alias", "ca", "-dname", "CN=EC CA", "-ext", "bc=ca:true", "-storetype", "PKCS12", "-storepass", "secret", "-keystore", store.toString())
+                .redirectErrorStream(true).redirectOutput(ProcessBuilder.Redirect.DISCARD).start();
+        assertThat(made.waitFor()).isZero();
+        java.security.KeyStore keys = java.security.KeyStore.getInstance(store.toFile(), "secret".toCharArray());
+        new KeyTool().writeCertificate((java.security.cert.X509Certificate) keys.getCertificate("ca"), dir.toString(), "ca.cer");
+        new KeyTool().writePrivateKey((java.security.PrivateKey) keys.getKey("ca", "secret".toCharArray()), dir.toString(), "ca.pfx");
+        Config config = new Config();
+        config.getCa().setCert(dir.resolve("ca.cer").toString());
+        config.getCa().setPriKey(dir.resolve("ca.pfx").toString());
+
+        assertThatThrownBy(() -> SSLUtil.initializeSSLContext(config)).hasMessageContaining("RSA");
+    }
 }

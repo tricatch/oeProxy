@@ -142,8 +142,16 @@ public class HttpResponse {
      * @return true if connection should be closed
      */
     public boolean shouldCloseConnection() {
-        return "close".equalsIgnoreCase(connection) || 
-               (version != null && version.equals("HTTP/1.0") && !"keep-alive".equalsIgnoreCase(connection));
+        return connectionHas("close") ||
+               (version != null && version.equals("HTTP/1.0") && !connectionHas("keep-alive"));
+    }
+
+    private boolean connectionHas(String option) {
+        if (connection == null) return false;
+        for (String o : connection.split(",")) {
+            if (option.equalsIgnoreCase(o.trim())) return true;
+        }
+        return false;
     }
     
     /**

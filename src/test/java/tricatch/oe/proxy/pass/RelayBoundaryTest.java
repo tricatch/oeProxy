@@ -712,4 +712,84 @@ class RelayBoundaryTest {
             }
         }
     }
+
+    @Test
+    void twoHostHeaders_areRefused_afterTheBodyIsRead() throws Exception {
+        vhost("http", proxy.http(recording()), "/**");
+        for (String other : List.of("other.example.test", "")) {
+            try (Client client = proxy.client(HOST)) {
+                client.send(request("POST /", "Host: " + other + "\r\nContent-Length: 8000000\r\n"));
+                client.out.write(new byte[8_000_000]);
+                client.out.flush();
+                assertThat(client.read().status()).contains(" 400 ");
+            }
+        }
+        assertThat(received).isEmpty();
+    }
+
+    /** Whether the other side has ended the connection: writing fails then, without reading anything. */
+    private static boolean endsWithin(OutputStream out, long ms) throws InterruptedException {
+        long deadline = System.nanoTime() + ms * 1_000_000;
+        while (System.nanoTime() - deadline < 0) {
+            try {
+                out.write(1);
+                out.flush();
+            } catch (IOException e) {
+                return true;
+            }
+            Thread.sleep(50);
+        }
+        return false;
+    }
+
+    @Test
+    void aBackendThatStopsReadingAnUpload_isLeftAfterThe504() throws Exception {
+        CountDownLatch answered = new CountDownLatch(1);
+        List<Boolean> ended = new CopyOnWriteArrayList<>();
+        CountDownLatch checked = new CountDownLatch(1);
+        vhost("http", proxy.http((in, out, socket) -> {
+            head(in);
+            answered.await(20, TimeUnit.SECONDS);
+            ended.add(endsWithin(out, 3000));
+            checked.countDown();
+        }), "/**");
+        try (Client client = proxy.client(HOST)) {
+            client.send(request("POST /", "Content-Length: 500000000\r\n"));
+            Thread.ofPlatform().daemon().start(() -> {
+                byte[] block = new byte[1 << 16];
+                try {
+                    while (true) client.out.write(block);
+                } catch (IOException ignored) {
+                    // the proxy gave up
+                }
+            });
+            assertThat(client.read().status()).contains(" 504 ");
+            answered.countDown();
+            assertThat(checked.await(10, TimeUnit.SECONDS)).isTrue();
+        }
+        assertThat(ended).containsExactly(true);
+    }
+
+    @Test
+    void aWebSocketClientThatStopsReading_isLeftAfterTheIdleTimeout() throws Exception {
+        vhost("http", proxy.http((in, out, socket) -> {
+            head(in);
+            out.write(SWITCHING.getBytes());
+            byte[] frames = new byte[1 << 16];
+            for (int i = 0; i < frames.length; i += 4) {
+                frames[i] = (byte) 0x82;
+                frames[i + 1] = 2;
+            }
+            while (true) out.write(frames);
+        }), "/**");
+        PassRequestExecutor.setWebSocketIdleTimeoutMs(1000);
+        try (Client client = proxy.client(HOST)) {
+            client.send(request("GET /ws", UPGRADE));
+            assertThat(head(client.in)).contains(" 101 ");
+            Thread.sleep(4000); // every buffer fills up, then nothing moves for the timeout
+            assertThat(endsWithin(client.out, 2000)).isTrue();
+        } finally {
+            PassRequestExecutor.setWebSocketIdleTimeoutMs(PassRequestExecutor.WEBSOCKET_IDLE_TIMEOUT_MS);
+        }
+    }
 }

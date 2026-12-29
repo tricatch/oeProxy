@@ -93,4 +93,35 @@ class CaGeneratorTest {
             }
         }
     }
+
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.ValueSource(strings = {"My Company, Inc", "Dev,O=Other", "a=b", "a+b", "a;b", "#a", " a ", "a\\b", "a\"b", "<a>", "한글"})
+    void aName_isTakenAsItIs(String name, @TempDir Path dir) throws Exception {
+        new CaGenerator().generate(dir, name, false);
+        var subject = new javax.naming.ldap.LdapName(new KeyTool().readCertificate(dir.toString(), "ca.cer").getSubjectX500Principal().getName());
+        assertThat(subject.size()).isEqualTo(1);
+        assertThat(subject.getRdn(0).getValue()).isEqualTo(name);
+    }
+
+    @Test
+    void theOldKey_isKept_whenItCannotBePutBack(@TempDir Path dir) throws Exception {
+        new CaGenerator().generate(dir, "Old CA", false);
+        byte[] key = Files.readAllBytes(dir.resolve("ca.pfx"));
+        int[] moves = {0};
+        CaGenerator failing = new CaGenerator() {
+            @Override
+            void move(Path from, Path to) throws java.io.IOException {
+                if (++moves[0] >= 3) throw new java.io.IOException("in use"); // the new certificate, then the old key
+                super.move(from, to);
+            }
+        };
+        Path[] kept = new Path[1];
+        assertThatThrownBy(() -> failing.generate(dir, "New CA", true)).isInstanceOf(java.io.IOException.class).satisfies(e -> {
+            try (var files = Files.list(dir)) {
+                kept[0] = files.filter(f -> f.getFileName().toString().endsWith(".old")).findFirst().orElseThrow();
+            }
+            assertThat(e.getMessage()).contains(kept[0].getFileName().toString());
+        });
+        assertThat(Files.readAllBytes(kept[0])).isEqualTo(key);
+    }
 }

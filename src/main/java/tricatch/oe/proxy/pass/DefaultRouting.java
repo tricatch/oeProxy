@@ -50,8 +50,8 @@ final class DefaultRouting {
     static DefaultRoute resolve(Socket client, HttpRequest request) throws MisdirectedRequestException {
         if (request.getHost() == null || !isAvailable(client)) return null;
 
-        // An absolute-form target or a second Host would get around the SNI check below: a server
-        // may route by either of them rather than by the Host header that was checked.
+        // An absolute-form target would get around the SNI check below: a server may route by it
+        // rather than by the Host header that was checked. (A second Host is refused for every request.)
         String target = request.getPath();
         if ("CONNECT".equals(request.getMethod())) {
             // The upstream would turn the connection into a raw tunnel, past every check here.
@@ -59,9 +59,6 @@ final class DefaultRouting {
         }
         if (!target.startsWith("/") && !"*".equals(target)) {
             throw new IllegalArgumentException("Only origin-form request targets are accepted on the default route");
-        }
-        if (countHostHeaders(request.getHeaders()) != 1) {
-            throw new IllegalArgumentException("Exactly one Host header is required on the default route");
         }
 
         String host = HostNames.canonical(request.getHost());
@@ -114,16 +111,6 @@ final class DefaultRouting {
             if (value.charAt(i) >= 0x80) return false;
         }
         return true;
-    }
-
-    private static int countHostHeaders(HeaderLines headers) {
-        int count = 0;
-        for (int i = 1; i < headers.size(); i++) {
-            String line = headers.get(i).toString();
-            int colon = line.indexOf(':');
-            if (colon > 0 && "host".equalsIgnoreCase(line.substring(0, colon))) count++;
-        }
-        return count;
     }
 
     // Read after the handshake, so it holds for a resumed session as well.
