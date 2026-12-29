@@ -47,6 +47,9 @@ public class ReverseProxyServer {
     // identification now lives in ClaimedIpRegistry (an explicit, time-bounded claim - see
     // resolveIdentifier()) rather than an unbounded map here.
     private static final ConcurrentHashMap<String, VirtualHosts> identifierVirtualHostsMap = new ConcurrentHashMap<>();
+    // Counts the changes made to that map from outside, each before it is made: a table loaded
+    // meanwhile may be out of date and is not kept (see reloadVirtualHosts).
+    private static final java.util.concurrent.atomic.AtomicLong virtualHostsChanges = new java.util.concurrent.atomic.AtomicLong();
 
     // Invoked to lazily rebuild an owner's routing table when it isn't cached (e.g. right after
     // process start) - see reloadVirtualHosts(). Null (the default) until the embedding
@@ -390,10 +393,12 @@ public class ReverseProxyServer {
 
 
     public static void setVirtualHosts(Long userNo, String virtualHostsConfigYaml) throws MalformedURLException {
-        applyVirtualHosts(userNo, virtualHostsConfigYaml);
+        VirtualHosts virtualHosts = readVirtualHosts(virtualHostsConfigYaml);
+        virtualHostsChanges.incrementAndGet();
+        identifierVirtualHostsMap.put(identifierCodec.encode(userNo), virtualHosts);
     }
 
-    private static VirtualHosts applyVirtualHosts(Long userNo, String virtualHostsConfigYaml) throws MalformedURLException {
+    private static VirtualHosts readVirtualHosts(String virtualHostsConfigYaml) throws MalformedURLException {
 
         Representer representer = new Representer(new DumperOptions());
         representer.getPropertyUtils().setSkipMissingProperties(true);
@@ -411,10 +416,8 @@ public class ReverseProxyServer {
 
         VirtualHost virtualHost = yamlVirtualHost.load(virtualHostsConfigYaml);
 
-        String identifier = identifierCodec.encode(userNo);
         var converted = VirtualHostUtil.convert(virtualHost.getVirtual());
         requireInternalUpstreams(converted, internalOnlyUpstream);
-        identifierVirtualHostsMap.put(identifier, converted);
         return converted;
     }
 
@@ -425,6 +428,7 @@ public class ReverseProxyServer {
     // claims this same IP (claim()'s put() naturally overwrites the single owner a claimed IP maps
     // to). See invalidateVirtualHosts() below for the analogous no-side-effect table clear.
     public static void clearVirtualHosts(Long userNo) {
+        virtualHostsChanges.incrementAndGet();
         identifierVirtualHostsMap.remove(identifierCodec.encode(userNo));
     }
 
@@ -435,6 +439,7 @@ public class ReverseProxyServer {
      */
     public static void forgetUser(Long userNo) {
         String identifier = identifierCodec.encode(userNo);
+        virtualHostsChanges.incrementAndGet();
         identifierVirtualHostsMap.remove(identifier);
         ClaimedIpRegistry.release(identifier);
     }
@@ -443,6 +448,7 @@ public class ReverseProxyServer {
     // owner who isn't the current request (e.g. a collaborator on a shared vhost someone else
     // just edited). Their next request finds no cached entry and lazily reloads via getVirtualHosts().
     public static void invalidateVirtualHosts(Long userNo) {
+        virtualHostsChanges.incrementAndGet();
         identifierVirtualHostsMap.remove(identifierCodec.encode(userNo));
     }
 
@@ -518,13 +524,17 @@ public class ReverseProxyServer {
         Long userNo = identifierCodec.decode(identifier);
         if (userNo == null) throw new NotFoundProxyVirtualHostsException(message);
         VirtualHostsLoader loader = virtualHostsLoader;
+        long changes = virtualHostsChanges.get();
         try {
             var yaml = loader == null ? null : loader.load(userNo, clientIp);
             // Only this case may use a default route. A table that failed to load must not: the
             // domains it was meant to send to dev backends would go to the real sites instead.
             if (yaml == null || yaml.isBlank()) throw NotFoundProxyVirtualHostsException.noneConfigured(message);
+            VirtualHosts loaded = readVirtualHosts(yaml);
+            // Kept only if nothing changed since before it was loaded; the next request loads again then.
+            identifierVirtualHostsMap.compute(identifier, (k, current) -> virtualHostsChanges.get() == changes ? loaded : current);
             // Not read back from the map: a concurrent invalidate would make it look unconfigured.
-            return applyVirtualHosts(userNo, yaml);
+            return loaded;
         } catch (NotFoundProxyVirtualHostsException e) {
             throw e;
         } catch (Exception e) {

@@ -14,7 +14,7 @@ import java.util.concurrent.locks.ReentrantLock;
 
 /**
  * Monitor consumer for SSE. Receives all HttpEvents and emits JSON to OutputStream.
- * Caches REQ_HEADER, emits on RES_HEADER when full request/response info is available.
+ * A failed write (the client is gone) is thrown, and HttpEventManager removes this consumer.
  */
 public class HttpEventMonitorConsumer implements HttpEventConsumer {
 
@@ -44,7 +44,7 @@ public class HttpEventMonitorConsumer implements HttpEventConsumer {
     }
 
     @Override
-    public void process(HttpEvent event) {
+    public void process(HttpEvent event) throws IOException {
         if (event == null) {
             return;
         }
@@ -60,8 +60,6 @@ public class HttpEventMonitorConsumer implements HttpEventConsumer {
             }
         } catch (JsonProcessingException e) {
             logger.debug("Failed to serialize event: {}", e.getMessage());
-        } catch (IOException e) {
-            logger.trace("Monitor consumer write failed (client disconnected): {}", e.getMessage());
         }
     }
 }

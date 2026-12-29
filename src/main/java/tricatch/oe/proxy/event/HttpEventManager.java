@@ -130,18 +130,19 @@ public class HttpEventManager {
             try {
                 consumer.process(event);
             } catch (Exception e) {
+                // An IOException is how a monitor's client leaves.
+                if (e instanceof IOException) logger.info("Consumer gone, removing: clientId={}, channelId={}, {}", clientId, channelId, e.getMessage());
+                else logger.warn("Consumer failed, removing: clientId={}, channelId={}, error={}", clientId, channelId, e.getMessage(), e);
                 // Only the failing channel is deregistered; other channels/tabs for the same
                 // clientId keep receiving events. ConcurrentHashMap's iterator tolerates this
                 // removal mid-loop.
-                logger.warn("Consumer failed, removing: clientId={}, channelId={}, error={}",
-                        clientId, channelId, e.getMessage(), e);
                 // computeIfPresent makes "remove this channel, then drop the client entry if that
                 // was the last one" atomic with respect to addEventConsumer()'s compute on
                 // the same key: ConcurrentHashMap serializes compute-family calls per key, so a
                 // concurrent registration for this clientId can no longer land in a ChannelConsumers
                 // instance that this cleanup is about to (or just did) drop from the outer map.
                 clientConsumers.computeIfPresent(clientId, (id, cc) -> {
-                    cc.remove(channelId);
+                    cc.remove(channelId, consumer); // not one that took its channel meanwhile
                     return cc.isEmpty() ? null : cc;
                 });
             }

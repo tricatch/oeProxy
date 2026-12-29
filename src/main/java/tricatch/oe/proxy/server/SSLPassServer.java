@@ -17,6 +17,8 @@ public class SSLPassServer implements Runnable {
 
     private static final Logger logger = LoggerFactory.getLogger(SSLPassServer.class);
 
+    private static final long ACCEPT_RETRY_MS = 100;
+
     private volatile RunState runState = RunState.INIT;
     private volatile boolean running = true;
     private volatile SSLServerSocket sslSvrSocket = null;
@@ -80,6 +82,7 @@ public class SSLPassServer implements Runnable {
                 } catch (Exception e) {
                     if (!running || sslSvrSocket.isClosed()) break;
                     logger.error("errorSslPassServerAccept - " + e.getMessage(), e);
+                    Thread.sleep(ACCEPT_RETRY_MS); // it may last, and accept() fails at once then
                     continue;
                 }
 

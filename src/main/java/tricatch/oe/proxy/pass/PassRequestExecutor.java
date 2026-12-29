@@ -1,6 +1,5 @@
 package tricatch.oe.proxy.pass;
 
-import io.github.azagniotov.matcher.AntPathMatcher;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -27,6 +26,7 @@ import tricatch.oe.proxy.spi.ClientHints;
 import tricatch.oe.proxy.spi.DefaultRoute;
 import tricatch.oe.proxy.spi.UpstreamProxyResolver;
 import tricatch.oe.proxy.util.HtmlUtil;
+import tricatch.oe.proxy.util.PathMatcher;
 import tricatch.oe.proxy.util.SelfLoopOwnerRegistry;
 import tricatch.oe.proxy.util.SocketUtils;
 import tricatch.oe.proxy.util.SysUtil;
@@ -52,7 +52,6 @@ import java.util.concurrent.locks.LockSupport;
 public class PassRequestExecutor implements Stopable {
 
     private static final Logger logger = LoggerFactory.getLogger(PassRequestExecutor.class);
-    private static final AntPathMatcher PATH_MATCHER = new AntPathMatcher.Builder().build();
 
     // WebSocket connections are long-lived and often sit idle between messages, so they get their
     // own (longer) socket timeout instead of the configurable connectTimeout/readTimeout used for
@@ -929,7 +928,7 @@ public class PassRequestExecutor implements Stopable {
         String path = query < 0 ? uri : uri.substring(0, query);
 
         for (VirtualPath vu : urls) {
-            boolean matched = PATH_MATCHER.isMatch(vu.getPath(), path);
+            boolean matched = PathMatcher.matches(vu.getPath(), path);
 
             if (matched) {
                 virtualPath = vu;

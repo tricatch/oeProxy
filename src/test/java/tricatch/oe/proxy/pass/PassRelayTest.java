@@ -526,6 +526,20 @@ class PassRelayTest {
     }
 
     @Test
+    void aLongPath_isRouted() throws Exception {
+        route("""
+                virtual:
+                  - domain: a.test
+                    location:
+                      - host: http://127.0.0.1:%d
+                        path: [ /** ]
+                """.formatted(proxy.http(always("ok"))));
+        try (Client client = proxy.client("a.test")) {
+            assertThat(client.get("a.test", "/" + "a".repeat(60_000)).body()).isEqualTo("ok");
+        }
+    }
+
+    @Test
     void aBackendThatEndsDuringAnUpload_leavesTheClientA502() throws Exception {
         routeAll(proxy.http((in, out, socket) -> {
             head(in);

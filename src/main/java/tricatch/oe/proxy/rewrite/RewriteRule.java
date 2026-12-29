@@ -1,6 +1,6 @@
 package tricatch.oe.proxy.rewrite;
 
-import io.github.azagniotov.matcher.AntPathMatcher;
+import tricatch.oe.proxy.util.PathMatcher;
 
 import java.util.List;
 import java.util.Set;
@@ -28,8 +28,6 @@ import java.util.regex.Pattern;
 public record RewriteRule(String label, int line, boolean enabled, String host, List<String> paths, Set<String> methods,
                           List<Replace> urlReplace, List<QueryOp> query, List<HeaderOp> requestHeaders, Body requestBody,
                           Integer status, Integer delayMs, List<HeaderOp> responseHeaders, Body responseBody, boolean mock) {
-
-    private static final AntPathMatcher PATH_MATCHER = new AntPathMatcher.Builder().build();
 
     /**
      * A body change: at most one of {@code text} (sent as UTF-8) and {@code file} (an absolute
@@ -73,7 +71,7 @@ public record RewriteRule(String label, int line, boolean enabled, String host, 
         if (serverName == null || !hostMatches(serverName)) return false;
         if (!methods.isEmpty() && (method == null || !methods.contains(method))) return false;
         for (String p : paths) {
-            if (PATH_MATCHER.isMatch(p, path)) return true;
+            if (PathMatcher.matches(p, path)) return true;
         }
         return false;
     }

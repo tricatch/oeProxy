@@ -52,12 +52,12 @@ public class SSLUtil {
 
             KeyTool keyTool = new KeyTool();
             logger.info("Reading CA certificate: {}", ca.getCert());
-            Path certPath = Path.of(ca.getCert().trim());
+            Path certPath = Path.of(ca.getCert().trim()).toAbsolutePath(); // a bare file name has no parent
             X509Certificate rootCertificate = keyTool.readCertificate(
                     certPath.getParent().toString(), certPath.getFileName().toString());
 
             logger.info("Reading CA private key: {}", ca.getPriKey());
-            Path keyPath = Path.of(ca.getPriKey().trim());
+            Path keyPath = Path.of(ca.getPriKey().trim()).toAbsolutePath();
             PrivateKey rootPrivateKey;
             if (ca.getPriPwd() != null && !ca.getPriPwd().trim().isEmpty()) {
                 rootPrivateKey = keyTool.readPrivateKey(

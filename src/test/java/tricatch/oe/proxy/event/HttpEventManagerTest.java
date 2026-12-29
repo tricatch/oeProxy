@@ -253,6 +253,22 @@ class HttpEventManagerTest {
     }
 
     @Test
+    void aMonitorWhoseClientLeft_isRemoved() throws Exception {
+        HttpEventManager manager = HttpEventManager.getInstance();
+        java.io.OutputStream gone = new java.io.OutputStream() {
+            @Override
+            public void write(int b) throws java.io.IOException {
+                throw new java.io.IOException("Broken pipe");
+            }
+        };
+        manager.addEventConsumer(new tricatch.oe.proxy.event.consumer.HttpEventMonitorConsumer(
+                "gone-client", "ch", gone, new java.util.concurrent.locks.ReentrantLock()));
+        manager.enqueue(new HttpEvent("gone-client", "r1", HttpEventType.REQ_HEADER));
+        for (int i = 0; i < 100 && manager.hasSubscriber("gone-client"); i++) Thread.sleep(20);
+        assertThat(manager.hasSubscriber("gone-client")).isFalse();
+    }
+
+    @Test
     void bodiesWaiting_areLimitedByTheirSize() throws Exception {
         EventQueue queue = new EventQueue(10, 100);
         assertThat(queue.offer(event(60))).isTrue();

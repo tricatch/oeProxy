@@ -268,6 +268,11 @@ ReverseProxyServer.setRewriteRules(null);                     // 규칙 해제
   SSE 응답의 `replace`는 적용하지 않고 그대로 보냅니다(새 note `RewriteRules.N_BODY_STREAM`).
 - 큰 chunk가 나뉘어 오면 다 모일 때까지 기다리지 않고 오는 대로 전달합니다.
 - `--monitor=full`이 `Content-Length: 0`인 요청과 응답도 바로 출력합니다.
+- 수천 자가 넘는 긴 경로에서 응답 없이 연결이 끊기거나, `/**/*.js` 같은 패턴에서 오래 멈추던 문제를 고쳤습니다.
+  경로 매칭 결과는 같고, `ant-style-path-matcher` 의존성이 없어졌습니다.
+- 라우팅 테이블을 불러오는 중에 설정이 바뀌면 다음 요청이 다시 불러옵니다. 전에는 옛 테이블이 남을 수 있었습니다.
+- `setCaFiles`에 폴더 없이 파일 이름만 주어도 됩니다.
+- `HttpEventMonitorConsumer`는 쓰기에 실패하면 `IOException`을 던지고 등록이 해제됩니다.
 - 백엔드가 이 프록시 자신인 vhost는 끝없이 반복 접속하는 대신 502로 답합니다.
 - 본문을 고치는 Rewrite 규칙이 있을 때, 도중에 끊긴 본문을 완전한 메시지로 바꿔 보내지 않습니다. 받은 데까지
   원래 `Content-Length`나 chunked 틀로 보내고 연결을 닫습니다(note는 `body.read`).

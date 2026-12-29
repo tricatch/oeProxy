@@ -50,13 +50,14 @@ dependencies {
     implementation("org.bouncycastle:bcprov-jdk18on:1.85")
     implementation("org.bouncycastle:bcpkix-jdk18on:1.85")
     implementation("org.bouncycastle:bcutil-jdk18on:1.85")
-    implementation("io.github.azagniotov:ant-style-path-matcher:1.0.0")
     implementation("com.github.ben-manes.caffeine:caffeine:3.1.8")
 
     standaloneRuntime("org.slf4j:slf4j-simple:2.0.18")
 
     testImplementation("org.junit.jupiter:junit-jupiter:5.14.4")
     testImplementation("org.assertj:assertj-core:3.27.7")
+    // What PathMatcher replaced, to compare it with.
+    testImplementation("io.github.azagniotov:ant-style-path-matcher:1.0.0")
     testImplementation("ch.qos.logback:logback-classic:1.5.18")
     testRuntimeOnly("org.junit.platform:junit-platform-launcher")
 }
