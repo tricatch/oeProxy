@@ -34,6 +34,8 @@ import tricatch.oe.proxy.util.SysUtil;
 import javax.net.ssl.SSLHandshakeException;
 import java.io.Closeable;
 import java.io.IOException;
+import java.io.OutputStream;
+import java.net.InetAddress;
 import java.net.InetSocketAddress;
 import java.net.Socket;
 import java.net.SocketException;
@@ -104,6 +106,10 @@ public class PassRequestExecutor implements Stopable {
     // Set by the response thread for a confirmed 101. Until then nothing the client sends after an
     // upgrade request goes upstream: after a refusal it is the next request, to be checked as one.
     private volatile boolean upgraded = false;
+
+    // How long the body of a request answered without it is read: per pause, and in all.
+    private static final int DROP_BODY_IDLE_MS = 2000;
+    private static final long DROP_BODY_MAX_MS = 10_000;
     private volatile boolean upstreamEnded = false;
 
     private Thread thisThread = null;
@@ -229,6 +235,9 @@ public class PassRequestExecutor implements Stopable {
         long since = this.awaitingSinceNanos;
         HttpStreamWriter out = this.serverOut;
         if (out != null && out.getLastFlushNanos() - since > 0) since = out.getLastFlushNanos();
+        // An upload a rewrite rule edits is collected first, so nothing is sent while it arrives.
+        HttpStreamReader in = this.clientIn;
+        if (in != null && in.getLastReadNanos() - since > 0) since = in.getLastReadNanos();
         long left = this.serverReadTimeout - (System.nanoTime() - since) / 1_000_000;
         // A timer may fire a few ms early; that is still "overdue".
         return left > 20 ? (int) left : 0;
@@ -478,6 +487,9 @@ public class PassRequestExecutor implements Stopable {
                 InetSocketAddress proxy = defaultRoute != null ? defaultRoute.proxy() : proxyFor(rid, httpRequest.getHost(), virtualPath);
                 targetChanged |= !Objects.equals(preProxy, proxy);
                 preProxy = proxy;
+                // An upload to edit is collected before anything is sent: a kept connection could reach
+                // the upstream's idle limit meanwhile, a new one has only begun.
+                targetChanged |= plan != null && plan.changesRequestBody() && httpRequest.hasBody();
                 preVirtualPath = virtualPath;
                 preDefaultRoute = defaultRoute;
 
@@ -592,6 +604,7 @@ public class PassRequestExecutor implements Stopable {
             try {
                 if (clientOut != null && claimErrorResponse()) {
                     answer(HtmlUtil.badGateway(e, this.clientHints), clientOut, false);
+                    dropRequestBody();
                 }
             } catch (IOException io) {
                 logger.error("{}, Failed to write 502 response: {}", uid, io.getMessage(), io);
@@ -625,6 +638,7 @@ public class PassRequestExecutor implements Stopable {
             try {
                 if (clientOut != null && claimErrorResponse()) {
                     answer(HtmlUtil.notFoundVhost(e.getRequestHost(), e.getRequestPath(), this.clientHints), clientOut, false);
+                    dropRequestBody();
                 }
             } catch (IOException io) {
                 logger.error("{}, Failed to write not-found-vhost response: {}", uid, io.getMessage(), io);
@@ -634,6 +648,7 @@ public class PassRequestExecutor implements Stopable {
             try {
                 if (clientOut != null && claimErrorResponse()) {
                     answer(HtmlUtil.misdirectedRequest(e.getMessage()), clientOut, false);
+                    dropRequestBody();
                 }
             } catch (IOException io) {
                 logger.error("{}, Failed to write 421 response: {}", uid, io.getMessage(), io);
@@ -650,6 +665,7 @@ public class PassRequestExecutor implements Stopable {
             try {
                 if (clientOut != null && claimErrorResponse()) {
                     answer(HtmlUtil.noVhosts(this.clientId, this.identifierHeader, this.clientHints), clientOut, false);
+                    dropRequestBody();
                 }
             } catch (IOException io) {
                 logger.error("{}, Failed to write no-vhosts response: {}", uid, io.getMessage(), io);
@@ -661,6 +677,7 @@ public class PassRequestExecutor implements Stopable {
             try {
                 if (clientOut != null && claimErrorResponse()) {
                     answer(HtmlUtil.badRequest(e.getMessage()), clientOut, false);
+                    dropRequestBody();
                 }
             } catch (IOException io) {
                 logger.error("{}, Failed to write 400 response: {}", uid, io.getMessage(), io);
@@ -692,7 +709,8 @@ public class PassRequestExecutor implements Stopable {
      */
     void answer(HtmlUtil.Page page, HttpStreamWriter out, boolean responseReported) throws IOException {
         if (this.monitored) {
-            reportRequest(HttpStream.NONE);
+            HttpRequest request = receivedRequest();
+            reportRequest(request == null ? HttpStream.NONE : request.getHttpStream());
             HttpEvent event = new HttpEvent(this.ownerIdentifier, this.rid,
                     responseReported ? HttpEventType.RES_REWRITE : HttpEventType.RES_HEADER);
             event.setHeaders(page.headers().copy());
@@ -703,6 +721,43 @@ public class PassRequestExecutor implements Stopable {
             Rewriting.sentBody(this.ownerIdentifier, this.rid, HttpStream.Flow.RES, HttpEventType.RES_BODY, page.body());
         }
         page.writeTo(out);
+    }
+
+    /** The current request as its headers describe it, or null when they cannot be parsed. */
+    private HttpRequest receivedRequest() {
+        try {
+            return this.requestHeaders.parseHttpRequest();
+        } catch (IllegalArgumentException e) {
+            return null;
+        }
+    }
+
+    /**
+     * Reads the body of a request that was answered without it: closing the connection with unread
+     * data in it resets it, which can cost the client the answer. Given up when the client pauses or
+     * takes too long; the answer is out already.
+     */
+    private void dropRequestBody() {
+        HttpRequest request = receivedRequest();
+        if (request == null || !request.hasBody() || this.webSocketRequest) return;
+        long deadline = System.nanoTime() + DROP_BODY_MAX_MS * 1_000_000;
+        OutputStream nowhere = new OutputStream() {
+            @Override
+            public void write(int b) throws IOException {
+                write(null, 0, 1);
+            }
+
+            @Override
+            public void write(byte[] b, int off, int len) throws IOException {
+                if (System.nanoTime() - deadline > 0) throw new IOException("the request body takes too long");
+            }
+        };
+        try {
+            clientSocket.setSoTimeout(DROP_BODY_IDLE_MS);
+            RelayBody.relayRequestBody(this.ownerIdentifier, this.rid, HttpStream.Flow.REQ, request, clientIn, new HttpStreamWriter(nowhere), this.monitored);
+        } catch (IOException | RuntimeException e) { // also the fields closeAll() clears when the server stops
+            logger.debug("{}, request body not read to its end: {}", rid, e.getMessage());
+        }
     }
 
     private void closeAll(){
@@ -840,6 +895,18 @@ public class PassRequestExecutor implements Stopable {
         }
     }
 
+    /** Whether any address of {@code host} is this proxy: the connection may be made to each of them. */
+    private static boolean leadsBackHere(String host, int port) {
+        try {
+            for (InetAddress address : InetAddress.getAllByName(host)) {
+                if (DefaultRouting.isThisProxy(new InetSocketAddress(address, port))) return true;
+            }
+            return false;
+        } catch (UnknownHostException e) {
+            return false; // connecting reports it
+        }
+    }
+
     private Socket createServerSocket(String rid, String vhost, VirtualPath virtualPath, InetSocketAddress proxy) throws BadGatewayException {
 
         if( logger.isDebugEnabled() ){
@@ -855,7 +922,7 @@ public class PassRequestExecutor implements Stopable {
 
         // The request would come back with the same Host, match the same location and connect here
         // again, without end. Behind a proxy the address is not known (nor looked up) here.
-        if (proxy == null && DefaultRouting.isThisProxy(new InetSocketAddress(target.getHost(), portOf(target)))) {
+        if (proxy == null && leadsBackHere(target.getHost(), portOf(target))) {
             throw new BadGatewayException(rid, vhost, target, virtualPath.getPath(),
                     new IOException("Backend " + target.getHost() + ":" + portOf(target) + " leads back to this proxy"));
         }

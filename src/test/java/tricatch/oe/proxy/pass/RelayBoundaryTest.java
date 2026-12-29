@@ -398,6 +398,52 @@ class RelayBoundaryTest {
     }
 
     @Test
+    void anUploadToEditLongerThanTheTimeout_isNotA504() throws Exception {
+        vhost("http", proxy.http(recording()), "/**");
+        ReverseProxyServer.setRewriteRules(RewriteRules.parse("""
+                - match: { host: %s, method: POST }
+                  request: { body: { replace: [ { find: x, with: yy } ] } }
+                """.formatted(HOST)));
+        try (Client client = proxy.client(HOST)) {
+            // Also over a connection that is already open.
+            assertThat(client.get(HOST, "/").status()).contains(" 200 ");
+            client.send(request("POST /", "Content-Length: 8\r\n"));
+            for (int i = 0; i < 8; i++) {
+                Thread.sleep(400);
+                client.send("x");
+            }
+            assertThat(client.read().status()).contains(" 200 ");
+            assertThat(received.get(received.size() - 1)).contains("Content-Length: 16");
+        } finally {
+            ReverseProxyServer.setRewriteRules(null);
+        }
+    }
+
+    @Test
+    void anUploadToEdit_doesNotWaitOnAKeptConnection() throws Exception {
+        vhost("http", proxy.http((in, out, socket) -> {
+            for (String head; !(head = head(in)).isEmpty(); ) {
+                in.readNBytes(contentLength(head));
+                reply(out, "ok");
+                socket.setSoTimeout(300); // its keep-alive limit
+            }
+        }), "/**");
+        ReverseProxyServer.setRewriteRules(RewriteRules.parse("""
+                - match: { host: %s, method: POST }
+                  request: { body: { replace: [ { find: x, with: yy } ] } }
+                """.formatted(HOST)));
+        try (Client client = proxy.client(HOST)) {
+            assertThat(client.get(HOST, "/").status()).contains(" 200 ");
+            client.send(request("POST /", "Content-Length: 2\r\n") + "x");
+            Thread.sleep(700);
+            client.send("x");
+            assertThat(client.read().status()).contains(" 200 ");
+        } finally {
+            ReverseProxyServer.setRewriteRules(null);
+        }
+    }
+
+    @Test
     void aSilentBackend_stillTimesOutOnTime() throws Exception {
         vhost("http", proxy.http((in, out, socket) -> {
             head(in);

@@ -24,6 +24,7 @@ public class HttpStreamReader implements Closeable {
     private final byte[] buf;
     private int pos = 0;
     private int count = 0;
+    private volatile long lastReadNanos = System.nanoTime();
 
     /**
      * Creates HttpStreamReader with specified buffer size
@@ -38,7 +39,13 @@ public class HttpStreamReader implements Closeable {
     private int fill() throws IOException {
         pos = 0;
         count = in.read(buf, 0, buf.length);
+        lastReadNanos = System.nanoTime();
         return count;
+    }
+
+    /** {@link System#nanoTime()} of the last time data (or the end of the stream) arrived. */
+    public long getLastReadNanos() {
+        return lastReadNanos;
     }
 
     /**
@@ -66,7 +73,9 @@ public class HttpStreamReader implements Closeable {
         if (pos >= count) {
             // Bypass the internal buffer for large reads once it's drained, same as BufferedInputStream.
             if (len >= buf.length) {
-                return in.read(b, off, len);
+                int n = in.read(b, off, len);
+                lastReadNanos = System.nanoTime();
+                return n;
             }
             if (fill() == -1) return -1;
         }
@@ -169,7 +178,7 @@ public class HttpStreamReader implements Closeable {
      *
      * @param headers HeaderLines object to populate with headers
      * @param maxLineLength maximum length for each header line
-     * @return total number of bytes read, or -1 if end of stream is reached
+     * @return total number of bytes read, or -1 if the stream ended before the empty line did
      * @throws IOException when I/O error occurs
      */
     public int readHeaders(HeaderLines headers, int maxLineLength) throws IOException {
@@ -189,8 +198,10 @@ public class HttpStreamReader implements Closeable {
             int bytesRead = readLine(lineBuffer, maxLineLength);
 
             if (bytesRead == -1) {
-                // End of stream reached
-                return totalBytesRead > 0 ? totalBytesRead : -1;
+                // Without the empty line the block is cut short: a header that is missing (a
+                // Content-Length, say) would change what the message means.
+                headers.clear();
+                return -1;
             }
 
             totalBytesRead += bytesRead;

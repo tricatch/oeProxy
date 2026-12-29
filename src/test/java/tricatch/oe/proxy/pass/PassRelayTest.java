@@ -327,6 +327,46 @@ class PassRelayTest {
         }
     }
 
+    @Test
+    void anUploadThatCannotBeRelayed_stillGetsItsAnswer() throws Exception {
+        routeAll(1); // nothing listens there
+        for (String protocol : List.of("TLSv1.2", "TLSv1.3")) {
+            for (String host : List.of(HOST, "other.test")) {
+                for (int i = 0; i < 5; i++) {
+                    try (Client client = proxy.client(HOST, protocol)) {
+                        client.send("POST / HTTP/1.1\r\nHost: " + host + "\r\nContent-Length: 5000000\r\n\r\n");
+                        client.out.write(new byte[5_000_000]);
+                        client.out.flush();
+                        assertThat(client.read().status()).contains(host.equals(HOST) ? " 502 " : " 404 ");
+                    }
+                }
+            }
+        }
+    }
+
+    @Test
+    void headersCutShort_areNotAMessage() throws Exception {
+        for (String cut : List.of("HTTP/1.1 200 OK\r\nX-A: b\r\n", "HTTP/1.1 200 OK\r\nContent-Length: 1")) {
+            routeAll(proxy.http((in, out, socket) -> {
+                head(in);
+                out.write(cut.getBytes());
+                out.flush();
+            }));
+            try (Client client = proxy.client(HOST)) {
+                assertThat(client.get(HOST, "/").status()).contains(" 502 ");
+            }
+        }
+        // Nor is a request: it does not reach the backend.
+        List<String> received = new CopyOnWriteArrayList<>();
+        routeAll(proxy.http((in, out, socket) -> received.add(head(in))));
+        try (Client client = proxy.client(HOST)) {
+            client.send("DELETE /all HTTP/1.1\r\nHost: " + HOST + "\r\n");
+            client.socket.shutdownOutput();
+            assertThat(client.read().status()).isEqualTo("closed");
+        }
+        assertThat(received).isEmpty();
+    }
+
     // ── Events of the responses the proxy makes itself ─────────
 
     /** The events of one exchange: "REQ_HEADER GET / HTTP/1.1", "RES_HEADER HTTP/1.1 502 Bad Gateway", "RES_BODY". */

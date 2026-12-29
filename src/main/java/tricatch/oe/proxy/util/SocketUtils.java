@@ -7,6 +7,7 @@ import javax.net.ssl.*;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
+import java.net.InetAddress;
 import java.net.InetSocketAddress;
 import java.net.Socket;
 import java.net.SocketTimeoutException;
@@ -38,36 +39,56 @@ public class SocketUtils {
     }
 
     private static Socket connect(String host, int port, int connectTimeout, int readTimeout, boolean internalOnly, InetSocketAddress proxy) throws IOException {
+        if (proxy == null) return connectDirectly(host, port, connectTimeout, readTimeout, internalOnly);
         // Behind a proxy the backend's address is not known here, so it cannot be checked.
-        if (proxy != null && internalOnly) {
+        if (internalOnly) {
             throw new IOException("Backend " + host + " is behind a proxy, which is not possible while internal-network backends only is on");
         }
         // The proxy resolves the name: this network may not know it.
-        InetSocketAddress endpoint = proxy == null ? new InetSocketAddress(host, port)
-                : proxy.isUnresolved() ? new InetSocketAddress(proxy.getHostString(), proxy.getPort()) : proxy;
-        requireInternalIfRestricted(endpoint, internalOnly);
+        InetSocketAddress endpoint = proxy.isUnresolved() ? new InetSocketAddress(proxy.getHostString(), proxy.getPort()) : proxy;
 
         Socket socket = new Socket();
         try {
-            if (proxy == null) {
-                socket.setSoTimeout(readTimeout);
+            String name = "Proxy " + proxy.getHostString() + ":" + proxy.getPort();
+            try {
+                if (endpoint.isUnresolved()) throw new IOException("unknown host");
                 socket.connect(endpoint, connectTimeout);
-            } else {
-                String name = "Proxy " + proxy.getHostString() + ":" + proxy.getPort();
-                try {
-                    if (endpoint.isUnresolved()) throw new IOException("unknown host");
-                    socket.connect(endpoint, connectTimeout);
-                } catch (IOException e) {
-                    throw new IOException(name + " cannot be reached: " + e.getMessage(), e);
-                }
-                openTunnel(socket, name, host, port, connectTimeout == 0 ? 0 : Math.max(connectTimeout, CONNECT_ANSWER_TIMEOUT_MS));
-                socket.setSoTimeout(readTimeout);
+            } catch (IOException e) {
+                throw new IOException(name + " cannot be reached: " + e.getMessage(), e);
             }
+            openTunnel(socket, name, host, port, connectTimeout == 0 ? 0 : Math.max(connectTimeout, CONNECT_ANSWER_TIMEOUT_MS));
+            socket.setSoTimeout(readTimeout);
         } catch (IOException e) {
             closeQuietly(socket);
             throw e;
         }
         return socket;
+    }
+
+    /**
+     * Connects to the first address of {@code host} that accepts: a development server on "localhost"
+     * may listen on ::1 only. The next one is tried after a refusal, not after a timeout, so that a
+     * host that is down takes no longer to report than one timeout.
+     */
+    private static Socket connectDirectly(String host, int port, int connectTimeout, int readTimeout, boolean internalOnly) throws IOException {
+        IOException first = null;
+        for (InetAddress address : InetAddress.getAllByName(host)) {
+            InetSocketAddress endpoint = new InetSocketAddress(address, port);
+            requireInternalIfRestricted(endpoint, internalOnly);
+            Socket socket = new Socket();
+            try {
+                socket.setSoTimeout(readTimeout);
+                socket.connect(endpoint, connectTimeout);
+                return socket;
+            } catch (SocketTimeoutException e) {
+                closeQuietly(socket);
+                throw first != null ? first : e;
+            } catch (IOException e) {
+                closeQuietly(socket);
+                if (first == null) first = e;
+            }
+        }
+        throw first;
     }
 
     /**
@@ -218,8 +239,8 @@ public class SocketUtils {
 
     private static void requireInternalIfRestricted(InetSocketAddress endpoint, boolean internalOnly) throws IOException {
         if (!internalOnly) return;
-        var address = endpoint.getAddress(); // null when the name does not resolve; connect() reports that itself
-        if (address != null && !isInternalAddress(address)) {
+        var address = endpoint.getAddress();
+        if (!isInternalAddress(address)) {
             throw new IOException("Backend " + endpoint.getHostString() + " resolves to " + address.getHostAddress()
                     + ", which is not an internal-network address (internal-network backends only is on)");
         }

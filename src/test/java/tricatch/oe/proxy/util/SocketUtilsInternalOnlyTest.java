@@ -8,6 +8,7 @@ import java.net.ServerSocket;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
+import static org.junit.jupiter.api.Assumptions.assumeTrue;
 
 // "Allow internal-network backends only": the address a backend name resolves to is checked before
 // the proxy connects, so the restriction cannot be dodged by a name that resolves to a public host.
@@ -52,6 +53,19 @@ class SocketUtilsInternalOnlyTest {
         try (var server = new ServerSocket(0, 1, InetAddress.getLoopbackAddress())) {
             try (var socket = SocketUtils.createHttp("127.0.0.1", server.getLocalPort(), 2000, 2000, true)) {
                 assertThat(socket.isConnected()).isTrue();
+            }
+        }
+    }
+
+    @Test
+    void aServerOnAnotherAddressOfTheName_isFound() throws Exception {
+        InetAddress[] addresses = InetAddress.getAllByName("localhost");
+        assumeTrue(addresses.length > 1, "localhost has one address here");
+        for (InetAddress address : addresses) {
+            try (var server = new ServerSocket(0, 1, address)) {
+                try (var socket = SocketUtils.createHttp("localhost", server.getLocalPort(), 3000, 2000, true)) {
+                    assertThat(socket.getInetAddress()).isEqualTo(address);
+                }
             }
         }
     }
