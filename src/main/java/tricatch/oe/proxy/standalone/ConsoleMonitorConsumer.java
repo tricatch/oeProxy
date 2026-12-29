@@ -192,11 +192,11 @@ public class ConsoleMonitorConsumer implements HttpEventConsumer {
     }
 
     private static boolean requestBodyDone(Record r) {
-        return r.reqBodyDone || noBody(r.reqStream);
+        return r.reqBodyDone || noBody(r.reqStream) || emptyBody(r.reqStream, r.reqHeaders);
     }
 
     private static boolean responseBodyDone(Record r) {
-        if (r.resBodyDone || noBody(r.resStream)) return true;
+        if (r.resBodyDone || noBody(r.resStream) || emptyBody(r.resStream, r.resHeaders)) return true;
         if ("HEAD".equals(requestMethod(r.reqHeaders))) return true;
         String status = statusCode(r.resHeaders);
         return status.startsWith("1") && status.length() == 3 || "204".equals(status) || "304".equals(status);
@@ -205,6 +205,13 @@ public class ConsoleMonitorConsumer implements HttpEventConsumer {
     // Unknown (null) stream: don't wait for a body event that may never come.
     private static boolean noBody(HttpStream stream) {
         return stream == null || stream == HttpStream.NONE || stream == HttpStream.NULL || stream == HttpStream.WEBSOCKET;
+    }
+
+    // "Content-Length: 0" has no body event either.
+    private static boolean emptyBody(HttpStream stream, HeaderLines headers) {
+        if (stream != HttpStream.CONTENT_LENGTH) return false;
+        String length = headerValue(headers, "content-length");
+        return length != null && length.matches("0+");
     }
 
     // ---- output ----

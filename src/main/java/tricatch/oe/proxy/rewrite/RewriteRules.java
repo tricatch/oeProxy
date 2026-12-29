@@ -167,6 +167,8 @@ public final class RewriteRules {
     public static final String N_BODY_CHARSET = "body.charset";
     /** The body to edit ended before its framing (length or chunks) said: what came was sent as it was. */
     public static final String N_BODY_READ = "body.read";
+    /** The body to edit is an event stream (SSE), which may never end: it was sent as it was. */
+    public static final String N_BODY_STREAM = "body.stream";
 
     private static final Pattern DOMAIN = Pattern.compile(
             "^(?=.{1,253}$)(?!(?:.*\\.)?[0-9]+$)[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)*$");

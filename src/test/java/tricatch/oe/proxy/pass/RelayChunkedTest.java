@@ -102,6 +102,37 @@ class RelayChunkedTest {
     }
 
     @Test
+    void aPartOfAChunk_isSentOnBeforeTheRestComes() throws Exception {
+        ByteArrayOutputStream rawOut = new ByteArrayOutputStream();
+        byte[][] parts = {"a\r\nhello".getBytes(StandardCharsets.US_ASCII), "world\r\n0\r\n\r\n".getBytes(StandardCharsets.US_ASCII)};
+        String[] sentBefore = new String[parts.length];
+        java.io.InputStream source = new java.io.InputStream() {
+            int next = 0;
+
+            @Override
+            public int read() {
+                throw new UnsupportedOperationException();
+            }
+
+            @Override
+            public int read(byte[] b, int off, int len) {
+                if (next == parts.length) return -1;
+                sentBefore[next] = rawOut.toString(StandardCharsets.US_ASCII);
+                byte[] part = parts[next++];
+                System.arraycopy(part, 0, b, off, part.length);
+                return part.length;
+            }
+        };
+
+        HttpStream.Connection result = RelayChunked.relay("client1", "rid5", HttpStream.Flow.RES,
+                new HttpStreamReader(source, HTTP.BODY_BUFFER_SIZE), new HttpStreamWriter(rawOut), false);
+
+        assertThat(result).isEqualTo(HttpStream.Connection.KEEP_ALIVE);
+        assertThat(sentBefore[1]).endsWith("hello");
+        assertThat(rawOut.toString(StandardCharsets.US_ASCII)).isEqualTo("a\r\nhelloworld\r\n0\r\n\r\n");
+    }
+
+    @Test
     void prematureEofMidChunkData_reportsClose() throws Exception {
         // The backend declares a 20-byte chunk but the connection dies after only 5 bytes.
         ByteArrayOutputStream input = new ByteArrayOutputStream();

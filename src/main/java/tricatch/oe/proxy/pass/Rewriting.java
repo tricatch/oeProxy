@@ -74,6 +74,9 @@ final class Rewriting {
     /** What a proxy that edits a response body asks for: the encodings it can undo. */
     private static final String ACCEPT_ENCODING = "Accept-Encoding: gzip, deflate";
 
+    /** How long the rest of a response body that is not sent on is read, before its connection is given up. */
+    private static final int DROP_RESPONSE_MS = 2000;
+
     /** The headers a 304 answers. */
     private static final List<String> CONDITIONS = List.of("If-None-Match", "If-Modified-Since");
 
@@ -211,18 +214,21 @@ final class Rewriting {
         // The body is read before the headers go out: a client waiting for "100 Continue" would
         // wait for nothing (curl gives up waiting after a second and sends it anyway).
         if (message.hasBody) headers.removeHeadersNamed("Expect");
-        return message.send(out, relay);
+        // Read to its end, however long the upload takes, so the client's connection stays in step.
+        return message.send(out, relay, () -> relay.relay(new HttpStreamWriter(OutputStream.nullOutputStream())));
     }
 
     /**
      * Writes the response with {@code plan}'s changes in place of writing {@code headers} and
      * relaying the body as they are.
      *
+     * @param upstreamTimeout sets the upstream's read timeout while a body that is not sent on is read
      * @return how the upstream connection continues
      */
     static HttpStream.Connection respond(RewritePlan plan, HeaderLines headers, HttpResponse response, boolean head,
-                                         HttpStreamReader in, HttpStreamWriter out,
+                                         HttpStreamReader in, HttpStreamWriter out, ReadTimeout upstreamTimeout,
                                          String owner, String rid, boolean monitored) throws IOException {
+        boolean events = isEventStream(headers); // the upstream's own type, before the rules change it
         pause(plan);
         int status = response.getStatusCode();
         if (plan.status() != null && plan.status() != status) {
@@ -235,17 +241,24 @@ final class Rewriting {
         HttpStream stream = response.getBodyStream();
         boolean upstreamBody = stream != HttpStream.NONE && stream != HttpStream.NULL;
         Relay relay = sink -> RelayBody.relayResponseBody(owner, rid, HttpStream.Flow.RES, response, in, sink, false);
+        // An event stream may never end, and an edit needs its end; a body replaced as a whole does not.
+        String note = bodyAllowed && upstreamBody && events && plan.editsResponseBody() ? RewriteRules.N_BODY_STREAM : null;
 
-        if (bodyAllowed && plan.changesResponseBody()) {
+        // A status changed to one without a body drops the upstream's, as a whole body does.
+        boolean dropUpstream = upstreamBody && (!bodyAllowed || plan.responseWhole() != null);
+        // One without an end in sight is not read at all; its connection cannot be used again.
+        boolean endless = events || stream == HttpStream.UNTIL_CLOSE;
+        if (dropUpstream && endless) headers.setHeaderLine("Connection: close");
+        Drop drop = () -> endless ? HttpStream.Connection.CLOSE : dropResponse(relay, upstreamTimeout, rid);
+
+        if (bodyAllowed && plan.changesResponseBody() && note == null) {
             Message message = new Message(HttpStream.Flow.RES, headers, upstreamBody ? stream : HttpStream.NONE,
                     response.getContentLength(), plan.responseWhole(), plan.responseReplace(),
                     setsHeader(plan.responseHeaders(), "Content-Encoding"),
                     owner, rid, plan, monitored, HttpEventType.RES_REWRITE, HttpEventType.RES_BODY);
-            return message.send(out, relay);
+            return message.send(out, relay, drop);
         }
 
-        // A status changed to one without a body drops the upstream's.
-        boolean dropUpstream = upstreamBody && !bodyAllowed;
         if (dropUpstream) {
             headers.removeHeadersNamed("Content-Length");
             headers.removeHeadersNamed("Transfer-Encoding");
@@ -254,12 +267,46 @@ final class Rewriting {
             // client would read until the connection closes.
             headers.setHeaderLine("Content-Length: 0");
         }
-        if (monitored) rewriteEvent(owner, rid, HttpEventType.RES_REWRITE, headers, plan, null);
+        if (monitored) rewriteEvent(owner, rid, HttpEventType.RES_REWRITE, headers, plan, note);
         out.writeHeaders(headers);
         if (!dropUpstream) {
             return RelayBody.relayResponseBody(owner, rid, HttpStream.Flow.RES, response, in, out, monitored);
         }
-        return relay.relay(new HttpStreamWriter(OutputStream.nullOutputStream()));
+        return drop.drop();
+    }
+
+    private static boolean isEventStream(HeaderLines headers) {
+        String type = headers.getHeaderValueAsString(HTTP.HEADER.CONTENT_TYPE);
+        return type != null && type.split(";", 2)[0].trim().equalsIgnoreCase("text/event-stream");
+    }
+
+    /**
+     * Reads a response body that is not sent on to its end, so the keep-alive connection stays in
+     * step. The client has its whole response by then, but its next request waits for this: a body
+     * that takes too long costs the connection instead.
+     */
+    private static HttpStream.Connection dropResponse(Relay relay, ReadTimeout timeout, String rid) {
+        long deadline = System.nanoTime() + DROP_RESPONSE_MS * 1_000_000L;
+        OutputStream nowhere = new OutputStream() {
+            @Override
+            public void write(int b) throws IOException {
+                write(null, 0, 1);
+            }
+
+            @Override
+            public void write(byte[] b, int off, int len) throws IOException {
+                if (System.nanoTime() - deadline > 0) throw new IOException("it takes too long");
+            }
+        };
+        try {
+            timeout.set(DROP_RESPONSE_MS);
+            HttpStream.Connection connection = relay.relay(new HttpStreamWriter(nowhere));
+            timeout.set(0);
+            return connection;
+        } catch (IOException e) {
+            logger.debug("{}, replaced response body not read to its end: {}", rid, e.getMessage());
+            return HttpStream.Connection.CLOSE;
+        }
     }
 
     /**
@@ -330,6 +377,18 @@ final class Rewriting {
         HttpStream.Connection relay(HttpStreamWriter sink) throws IOException;
     }
 
+    /** Gets rid of a message's own body, which is not sent on. */
+    @FunctionalInterface
+    private interface Drop {
+        HttpStream.Connection drop() throws IOException;
+    }
+
+    /** Sets a connection's read timeout in milliseconds; 0 for the configured one. */
+    @FunctionalInterface
+    interface ReadTimeout {
+        void set(int millis) throws IOException;
+    }
+
     /** One message (request or response) whose body the plan changes. */
     private static final class Message {
         final HttpStream.Flow flow;
@@ -366,14 +425,14 @@ final class Rewriting {
                     && !(stream == HttpStream.CONTENT_LENGTH && contentLength != null && contentLength == 0);
         }
 
-        HttpStream.Connection send(HttpStreamWriter out, Relay relay) throws IOException {
+        HttpStream.Connection send(HttpStreamWriter out, Relay relay, Drop drop) throws IOException {
             if (whole != null) {
                 byte[] body;
                 try {
                     body = load(whole);
                 } catch (NoteException e) {
                     // Read to its end, or closing the connection could cost the client the answer.
-                    if (flow == HttpStream.Flow.REQ && hasBody) relay.relay(new HttpStreamWriter(OutputStream.nullOutputStream()));
+                    if (flow == HttpStream.Flow.REQ && hasBody) drop.drop();
                     throw new RewriteFailedException(e.getMessage(), plan.rules());
                 }
                 // A whole body is not encoded, unless the rule says it is.
@@ -386,8 +445,7 @@ final class Rewriting {
                 }
                 if (!ruleSetsEncoding) headers.removeHeadersNamed("Content-Encoding");
                 writeBody(out, body);
-                // Read the original body to its end, so the connection stays in step.
-                return hasBody ? relay.relay(new HttpStreamWriter(OutputStream.nullOutputStream())) : HttpStream.Connection.KEEP_ALIVE;
+                return hasBody ? drop.drop() : HttpStream.Connection.KEEP_ALIVE;
             }
             // Edit the message's own body.
             if (!hasBody) return asIs(out, relay);

@@ -1039,6 +1039,68 @@ class RewriteRelayTest {
         }
     }
 
+    /** Answers /endless with a body that never ends, and tells when the proxy gave its connection up. */
+    private static Backend endless(String type, BlockingQueue<String> ended) {
+        return (in, out, socket) -> {
+            for (String head; !(head = head(in)).isEmpty(); ) {
+                if (!head.startsWith("GET /endless")) {
+                    reply(out, "next");
+                    continue;
+                }
+                out.write(("HTTP/1.1 200 OK\r\nContent-Type: " + type + "\r\nTransfer-Encoding: chunked\r\n\r\n").getBytes(StandardCharsets.ISO_8859_1));
+                try {
+                    while (true) {
+                        out.write("8\r\ndata:x\n\n\r\n".getBytes(StandardCharsets.ISO_8859_1));
+                        out.flush();
+                        Thread.sleep(50);
+                    }
+                } finally {
+                    ended.add("ended");
+                }
+            }
+        };
+    }
+
+    @Test
+    void aReplacedBodyThatNeverEnds_doesNotHoldTheConnection() throws Exception {
+        for (String type : List.of("text/event-stream; charset=utf-8", ";")) {
+            for (String response : List.of("{ body: { text: hi } }", "{ status: 204 }")) {
+                BlockingQueue<String> ended = new LinkedBlockingQueue<>();
+                routeAll(proxy.http(endless(type, ended)));
+                rules("- match: { host: HOST, path: /endless }\n  response: " + response + "\n");
+                try (Client client = proxy.client(HOST)) {
+                    Response r = client.get(HOST, "/endless");
+                    assertThat(r.body()).isEqualTo(response.contains("204") ? "" : "hi");
+                    // Known not to end, the stream is not even begun to be read, and the client is told.
+                    if (type.startsWith("text/event-stream")) assertThat(r.headers()).containsIgnoringCase("Connection: close");
+                    assertThat(client.read().status()).isEqualTo("closed");
+                }
+                assertThat(ended.poll(5, TimeUnit.SECONDS)).as(type + " " + response).isNotNull();
+            }
+        }
+    }
+
+    @Test
+    void anEventStreamToEdit_isSentAsItComes_withANote() throws Exception {
+        routeAll(proxy.http(endless("text/event-stream", new LinkedBlockingQueue<>())));
+        rules("""
+                - match: { host: HOST, path: /endless }
+                  response: { header: [ "X-Rule: 1" ], body: { replace: [ { find: x, with: y } ] } }
+                """);
+        List<HttpEvent> events = new CopyOnWriteArrayList<>();
+        HttpEventConsumer monitor = monitor(events);
+        HttpEventManager.getInstance().addEventConsumer(monitor);
+        try (Client client = proxy.client(HOST)) {
+            client.send("GET /endless HTTP/1.1\r\nHost: " + HOST + "\r\n\r\n");
+            assertThat(head(client.in)).contains("X-Rule: 1").contains("Transfer-Encoding: chunked");
+            assertThat(new String(client.in.readNBytes(13), StandardCharsets.UTF_8)).isEqualTo("8\r\ndata:x\n\n\r\n");
+            awaitCount(events, HttpEventType.RES_REWRITE, 1);
+            assertThat(first(events, HttpEventType.RES_REWRITE).getNote()).isEqualTo(RewriteRules.N_BODY_STREAM);
+        } finally {
+            HttpEventManager.getInstance().removeEventConsumer(monitor);
+        }
+    }
+
     private static HttpEventConsumer monitor(List<HttpEvent> events) {
         return new HttpEventConsumer() {
             @Override

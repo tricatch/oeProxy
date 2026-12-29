@@ -174,7 +174,9 @@ public class PassResponseExecutor implements Stopable {
                     // A body to edit is read first: until something was written, a failure is answered.
                     long before = clientOut.getWrittenBytes();
                     try {
-                        connection = Rewriting.respond(rewritePlan, responseHeaders, response, isHeadRequest, serverIn, clientOut, ownerIdentifier, rid, monitored);
+                        connection = Rewriting.respond(rewritePlan, responseHeaders, response, isHeadRequest, serverIn, clientOut,
+                                millis -> passRequestExecutor.setServerSoTimeout(millis == 0 ? passRequestExecutor.getServerReadTimeout() : millis),
+                                ownerIdentifier, rid, monitored);
                     } finally {
                         responseHeaderSent = clientOut.getWrittenBytes() != before;
                     }

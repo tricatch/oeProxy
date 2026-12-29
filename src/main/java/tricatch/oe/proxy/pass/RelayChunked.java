@@ -152,6 +152,8 @@ public class RelayChunked {
                 if (monitored) bodyCollector.add(chunkBodyBuffer, 0, bytesRead);
 
                 remainingBytes -= bytesRead;
+                // The rest of the chunk may take a while; its end is flushed below.
+                if (remainingBytes > 0) out.flush();
                 
                 if (logger.isDebugEnabled()) {
                     logger.debug("{}, {}, Relayed {} bytes of chunk, remaining: {}"

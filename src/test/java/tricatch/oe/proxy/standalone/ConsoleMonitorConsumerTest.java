@@ -82,6 +82,16 @@ class ConsoleMonitorConsumerTest {
         return bos.toByteArray();
     }
 
+    @Test
+    void full_doesNotWaitForTheBodyOfAContentLengthZero() {
+        ConsoleMonitorConsumer full = consumer(MonitorLevel.FULL);
+        full.process(withStream(event(HttpEventType.REQ_HEADER, "z1", 1L,
+                headers("POST /empty HTTP/1.1", "Host: app.test", "Content-Length: 0")), HttpStream.CONTENT_LENGTH));
+        assertThat(lines()).isEmpty();
+        full.process(resWith("z1", 2L, HttpStream.CONTENT_LENGTH, "Content-Length: 0"));
+        assertThat(lines()[0]).contains("POST app.test/empty -> 200").doesNotContain("incomplete");
+    }
+
     // ---- BASIC ----
 
     @Test
