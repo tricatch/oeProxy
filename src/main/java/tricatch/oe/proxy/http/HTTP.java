@@ -13,7 +13,9 @@ public class HTTP {
     public static final int BODY_BUFFER_SIZE = 16 * 1024;
     /** Monitor body display limit (1MB). Bodies exceeding this are not collected for monitor. */
     public static final int MONITOR_BODY_LIMIT = 1024 * 1024;
-    public static final int CHUNK_SIZE_LINE_LENGTH = 128;
+    public static final int INIT_CHUNK_LINE_LENGTH = 128;
+    /** Upper bound on a chunk-size line; extensions such as a signature of the chunk belong to it. */
+    public static final int MAX_CHUNK_SIZE_LINE_LENGTH = 4 * 1024;
     /** Upper bound on a single WebSocket frame payload the relay will allocate a buffer for. */
     public static final int MAX_WEBSOCKET_FRAME_LENGTH = 16 * 1024 * 1024;
     public static final byte[] CRLF = "\r\n".getBytes();

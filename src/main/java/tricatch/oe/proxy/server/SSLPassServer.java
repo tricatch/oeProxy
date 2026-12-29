@@ -8,9 +8,10 @@ import tricatch.oe.proxy.cfg.Config;
 import tricatch.oe.proxy.cfg.attr.Https;
 import tricatch.oe.proxy.pass.PassRequestExecutor;
 
-import javax.net.ssl.SSLServerSocket;
-import javax.net.ssl.SSLServerSocketFactory;
+import javax.net.ssl.SSLSocket;
+import javax.net.ssl.SSLSocketFactory;
 import java.io.IOException;
+import java.net.ServerSocket;
 import java.net.Socket;
 
 public class SSLPassServer implements Runnable {
@@ -21,7 +22,8 @@ public class SSLPassServer implements Runnable {
 
     private volatile RunState runState = RunState.INIT;
     private volatile boolean running = true;
-    private volatile SSLServerSocket sslSvrSocket = null;
+    private volatile ServerSocket svrSocket = null;
+    private volatile SSLSocketFactory sslSocketFactory = null;
     /** The local address to listen on; null means every interface. */
     private final java.net.InetAddress bindAddress;
 
@@ -37,7 +39,7 @@ public class SSLPassServer implements Runnable {
 
     public void stop(){
         this.running = false;
-        if( this.sslSvrSocket!=null ) try{ this.sslSvrSocket.close(); }catch (Exception e){}
+        if( this.svrSocket!=null ) try{ this.svrSocket.close(); }catch (Exception e){}
     }
 
     public RunState getRunState(){
@@ -47,10 +49,9 @@ public class SSLPassServer implements Runnable {
 
     /** Opens the port, on the caller's thread so that a failure reaches it; {@link #run} then accepts. */
     public void open() throws IOException {
-        SSLServerSocketFactory ssf = ReverseProxyServer.getSslContext().getServerSocketFactory();
+        sslSocketFactory = ReverseProxyServer.getSslContext().getSocketFactory();
         // Backlog 0 keeps the platform default; a null bind address means every interface.
-        sslSvrSocket = (SSLServerSocket) ssf.createServerSocket(ReverseProxyServer.getConfig().getHttps().getPort(), 0, bindAddress);
-        sslSvrSocket.setEnabledProtocols(new String[] { "TLSv1.2", "TLSv1.3" });
+        svrSocket = new ServerSocket(ReverseProxyServer.getConfig().getHttps().getPort(), 0, bindAddress);
         this.runState = RunState.RUNNING;
     }
 
@@ -66,7 +67,7 @@ public class SSLPassServer implements Runnable {
             Https https = config.getHttps();
 
             logger.info("{} running...", clazzName);
-            logger.info("{} port: {}", clazzName, sslSvrSocket.getLocalPort());
+            logger.info("{} port: {}", clazzName, svrSocket.getLocalPort());
             logger.info("{} bind: {}", clazzName, bindAddress == null ? "*" : bindAddress.getHostAddress());
             logger.info("{} client.connect.timeout: {}", clazzName, https.getConnectTimeout() );
             logger.info("{} client.read.timeout: {}", clazzName, https.getReadTimeout() );
@@ -74,13 +75,13 @@ public class SSLPassServer implements Runnable {
             while (running) {
 
                 // A transient accept() failure (e.g. a momentary "too many open files") must not
-                // take down the whole listener — only stop() (which closes sslSvrSocket, turning
+                // take down the whole listener — only stop() (which closes svrSocket, turning
                 // the next accept() into a expected "Socket closed") should end this loop.
                 Socket socket;
                 try {
-                    socket = sslSvrSocket.accept();
+                    socket = svrSocket.accept();
                 } catch (Exception e) {
-                    if (!running || sslSvrSocket.isClosed()) break;
+                    if (!running || svrSocket.isClosed()) break;
                     logger.error("errorSslPassServerAccept - " + e.getMessage(), e);
                     Thread.sleep(ACCEPT_RETRY_MS); // it may last, and accept() fails at once then
                     continue;
@@ -94,7 +95,11 @@ public class SSLPassServer implements Runnable {
 
                 try {
                     socket.setSoTimeout(https.getReadTimeout());
-                    VThreadExecutor.run(new PassRequestExecutor(socket, https.getConnectTimeout(), https.getReadTimeout()));
+                    // Layered, so that the connection below stays at hand: closing it alone is how a
+                    // response that broke off is told from one that ended (see abortClient).
+                    SSLSocket sslSocket = (SSLSocket) sslSocketFactory.createSocket(socket, null, true); // server side
+                    sslSocket.setEnabledProtocols(new String[] { "TLSv1.2", "TLSv1.3" });
+                    VThreadExecutor.run(new PassRequestExecutor(sslSocket, socket, https.getConnectTimeout(), https.getReadTimeout()));
                 } catch (Exception e) {
                     logger.error("errorSslPassServerDispatch - " + e.getMessage(), e);
                     try { socket.close(); } catch (Exception ce) {}
@@ -105,7 +110,7 @@ public class SSLPassServer implements Runnable {
             if( "Socket closed".equals(e.getMessage()) ) logger.error( "sslPassServer socket closed");
             else logger.error("errorSslPassServer - " + e.getMessage(), e);
         } finally {
-            if( sslSvrSocket!=null ) try{ sslSvrSocket.close(); } catch (Exception e){}
+            if( svrSocket!=null ) try{ svrSocket.close(); } catch (Exception e){}
         }
 
         this.runState = RunState.STOPPED;

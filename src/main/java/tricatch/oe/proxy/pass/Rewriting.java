@@ -222,11 +222,11 @@ final class Rewriting {
      * Writes the response with {@code plan}'s changes in place of writing {@code headers} and
      * relaying the body as they are.
      *
-     * @param upstreamTimeout sets the upstream's read timeout while a body that is not sent on is read
+     * @param upstreamTimeouts how long the upstream may pause while its body is read
      * @return how the upstream connection continues
      */
     static HttpStream.Connection respond(RewritePlan plan, HeaderLines headers, HttpResponse response, boolean head,
-                                         HttpStreamReader in, HttpStreamWriter out, ReadTimeout upstreamTimeout,
+                                         HttpStreamReader in, HttpStreamWriter out, Timeouts upstreamTimeouts,
                                          String owner, String rid, boolean monitored) throws IOException {
         boolean events = isEventStream(headers); // the upstream's own type, before the rules change it
         pause(plan);
@@ -249,13 +249,14 @@ final class Rewriting {
         // One without an end in sight is not read at all; its connection cannot be used again.
         boolean endless = events || stream == HttpStream.UNTIL_CLOSE;
         if (dropUpstream && endless) headers.setHeaderLine("Connection: close");
-        Drop drop = () -> endless ? HttpStream.Connection.CLOSE : dropResponse(relay, upstreamTimeout, rid);
+        Drop drop = () -> endless ? HttpStream.Connection.CLOSE : dropResponse(relay, upstreamTimeouts, rid);
 
         if (bodyAllowed && plan.changesResponseBody() && note == null) {
             Message message = new Message(HttpStream.Flow.RES, headers, upstreamBody ? stream : HttpStream.NONE,
                     response.getContentLength(), plan.responseWhole(), plan.responseReplace(),
                     setsHeader(plan.responseHeaders(), "Content-Encoding"),
                     owner, rid, plan, monitored, HttpEventType.RES_REWRITE, HttpEventType.RES_BODY);
+            message.timeouts = upstreamTimeouts;
             return message.send(out, relay, drop);
         }
 
@@ -270,6 +271,7 @@ final class Rewriting {
         if (monitored) rewriteEvent(owner, rid, HttpEventType.RES_REWRITE, headers, plan, note);
         out.writeHeaders(headers);
         if (!dropUpstream) {
+            upstreamTimeouts.bodyBegins();
             return RelayBody.relayResponseBody(owner, rid, HttpStream.Flow.RES, response, in, out, monitored);
         }
         return drop.drop();
@@ -285,7 +287,7 @@ final class Rewriting {
      * step. The client has its whole response by then, but its next request waits for this: a body
      * that takes too long costs the connection instead.
      */
-    private static HttpStream.Connection dropResponse(Relay relay, ReadTimeout timeout, String rid) {
+    private static HttpStream.Connection dropResponse(Relay relay, Timeouts timeouts, String rid) {
         long deadline = System.nanoTime() + DROP_RESPONSE_MS * 1_000_000L;
         OutputStream nowhere = new OutputStream() {
             @Override
@@ -299,10 +301,8 @@ final class Rewriting {
             }
         };
         try {
-            timeout.set(DROP_RESPONSE_MS);
-            HttpStream.Connection connection = relay.relay(new HttpStreamWriter(nowhere));
-            timeout.set(0);
-            return connection;
+            timeouts.set(DROP_RESPONSE_MS);
+            return relay.relay(new HttpStreamWriter(nowhere));
         } catch (IOException e) {
             logger.debug("{}, replaced response body not read to its end: {}", rid, e.getMessage());
             return HttpStream.Connection.CLOSE;
@@ -383,9 +383,11 @@ final class Rewriting {
         HttpStream.Connection drop() throws IOException;
     }
 
-    /** Sets a connection's read timeout in milliseconds; 0 for the configured one. */
-    @FunctionalInterface
-    interface ReadTimeout {
+    /** Read timeouts of an upstream connection, for one response. */
+    interface Timeouts {
+        /** The client gets the body as it comes from here on: it may pause for longer. */
+        void bodyBegins() throws IOException;
+
         void set(int millis) throws IOException;
     }
 
@@ -403,6 +405,8 @@ final class Rewriting {
         final boolean monitored;
         final HttpEventType rewriteType, bodyType;
         final boolean hasBody;
+        /** Of the upstream; null for a request. */
+        Timeouts timeouts;
         String note;
 
         Message(HttpStream.Flow flow, HeaderLines headers, HttpStream stream, Long contentLength,
@@ -461,6 +465,7 @@ final class Rewriting {
             Capture capture = new Capture(MAX_RAW, () -> {
                 note = RewriteRules.N_BODY_SIZE;
                 writeHeaders(out);
+                if (timeouts != null) timeouts.bodyBegins();
                 return new WriterStream(out);
             });
             HttpStreamWriter sink = new HttpStreamWriter(capture);
@@ -503,6 +508,7 @@ final class Rewriting {
         private HttpStream.Connection asIs(HttpStreamWriter out, Relay relay) throws IOException {
             writeHeaders(out);
             if (!hasBody) return HttpStream.Connection.KEEP_ALIVE;
+            if (timeouts != null) timeouts.bodyBegins();
             HttpStream.Connection connection = relay.relay(out);
             out.flush();
             return connection;

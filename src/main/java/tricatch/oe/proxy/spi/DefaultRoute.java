@@ -9,7 +9,7 @@ import java.net.InetSocketAddress;
  *
  * @param connectHost   host name or IP address to connect to; it may differ from the requested domain
  * @param port          TCP port
- * @param readTimeoutMs how long the upstream may stay silent, or 0 for the proxy's configured read timeout
+ * @param readTimeoutMs how long the upstream may take to begin a response, or 0 for the proxy's configured read timeout
  * @param proxy         the HTTP proxy to reach {@code connectHost} through (a {@code CONNECT} tunnel), resolved
  *                      or not, or null to connect directly. {@code connectHost} is then not resolved here but
  *                      sent to the proxy, and the route is refused while

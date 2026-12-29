@@ -525,6 +525,108 @@ class PassRelayTest {
         assertThat(received).hasSize(1);
     }
 
+    private static final String CHUNKED = "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n";
+
+    /** Everything the client gets for one GET until its connection ends; the backend sends {@code parts}. */
+    private static String received(String... parts) throws Exception {
+        routeAll(proxy.http((in, out, socket) -> {
+            head(in);
+            for (String part : parts) {
+                if (part.startsWith("pause ")) {
+                    Thread.sleep(Long.parseLong(part.substring(6)));
+                } else if (part.equals("reset")) {
+                    socket.setSoLinger(true, 0);
+                } else {
+                    out.write(part.getBytes(java.nio.charset.StandardCharsets.ISO_8859_1));
+                    out.flush();
+                }
+            }
+        }));
+        try (Client client = proxy.client(HOST)) {
+            client.send("GET / HTTP/1.1\r\nHost: " + HOST + "\r\n\r\n");
+            return new String(client.in.readAllBytes(), java.nio.charset.StandardCharsets.ISO_8859_1);
+        }
+    }
+
+    @Test
+    void longChunkExtensionsAndTrailers_arePassedOn() throws Exception {
+        String response = CHUNKED + "2;chunk-signature=" + "f".repeat(1000) + "\r\nok\r\n0\r\nServer-Timing: " + "x".repeat(10_000) + "\r\n\r\n";
+        assertThat(received(response)).isEqualTo(response);
+    }
+
+    @Test
+    void aResponseThatHasBegun_mayPauseLongerThanTheReadTimeout() throws Exception {
+        int configured = ReverseProxyServer.getConfig().getHttps().getReadTimeout();
+        ReverseProxyServer.getConfig().getHttps().setReadTimeout(500);
+        try {
+            String first = CHUNKED + "2\r\nab\r\n", rest = "2\r\ncd\r\n0\r\n\r\n";
+            assertThat(received(first, "pause 1200", rest)).isEqualTo(first + rest);
+            assertThat(received("pause 1200", first)).as("its beginning may not").startsWith("HTTP/1.1 504 ");
+        } finally {
+            ReverseProxyServer.getConfig().getHttps().setReadTimeout(configured);
+        }
+    }
+
+    @Test
+    void aBodyWithoutALengthThatBreaksOff_doesNotLookComplete() throws Exception {
+        assertThat(received("HTTP/1.1 200 OK\r\n\r\nall of it")).endsWith("all of it");
+        org.assertj.core.api.Assertions.assertThatThrownBy(() -> received("HTTP/1.1 200 OK\r\n\r\npart", "pause 200", "reset"))
+                .isInstanceOf(java.io.IOException.class);
+    }
+
+    @Test
+    void aResponseWithRedundantLengthsOrAFoldedHeader_isPutRight() throws Exception {
+        assertThat(received("HTTP/1.1 200 OK\r\nContent-Length: 2\r\nX-A: 1,\r\n\t2\r\nContent-Length: 2\r\n\r\nok"))
+                .startsWith("HTTP/1.1 200 OK\r\n").contains("X-A: 1, 2\r\n").containsOnlyOnce("Content-Length: 2").endsWith("\r\n\r\nok");
+        assertThat(received("HTTP/1.1 200 OK\r\nContent-Length: 9\r\nTransfer-Encoding: chunked\r\n\r\n2\r\nok\r\n0\r\n\r\n"))
+                .isEqualTo(CHUNKED + "2\r\nok\r\n0\r\n\r\n");
+    }
+
+    @Test
+    void aRefusedResponse_saysWhy() throws Exception {
+        assertThat(received("HTTP/1.1 200 OK\r\nContent-Length: 2\r\nContent-Length: 3\r\n\r\nok"))
+                .startsWith("HTTP/1.1 502 ").contains("multiple Content-Length");
+    }
+
+    @Test
+    void stopping_endsTheThreadsWithoutAnUncaughtException() throws Exception {
+        List<Throwable> uncaught = new CopyOnWriteArrayList<>();
+        Thread.UncaughtExceptionHandler before = Thread.getDefaultUncaughtExceptionHandler();
+        Thread.setDefaultUncaughtExceptionHandler((t, e) -> uncaught.add(e));
+        try {
+            routeAll(proxy.http(always("x".repeat(20_000))));
+            java.util.concurrent.atomic.AtomicBoolean done = new java.util.concurrent.atomic.AtomicBoolean();
+            java.util.concurrent.atomic.AtomicInteger answered = new java.util.concurrent.atomic.AtomicInteger();
+            String upload = "POST / HTTP/1.1\r\nHost: " + HOST + "\r\nContent-Length: 50000\r\n\r\n" + "y".repeat(50_000);
+            List<Thread> clients = new java.util.ArrayList<>();
+            for (int i = 0; i < 8; i++) {
+                clients.add(Thread.ofPlatform().start(() -> {
+                    while (!done.get()) {
+                        try (Client client = proxy.client(HOST)) {
+                            while (!done.get()) {
+                                client.send(upload);
+                                if (!client.read().status().contains("200")) break;
+                                answered.incrementAndGet();
+                            }
+                        } catch (Exception ignored) {
+                            // stopped: connect again
+                        }
+                    }
+                }));
+            }
+            for (int i = 0; i < 40; i++) {
+                Thread.sleep(50);
+                tricatch.oe.proxy.server.VThreadExecutor.stopAll();
+            }
+            done.set(true);
+            for (Thread client : clients) client.join();
+            assertThat(answered.get()).isPositive();
+            assertThat(uncaught).isEmpty();
+        } finally {
+            Thread.setDefaultUncaughtExceptionHandler(before);
+        }
+    }
+
     @Test
     void aLongPath_isRouted() throws Exception {
         route("""

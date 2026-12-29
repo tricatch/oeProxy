@@ -547,7 +547,7 @@ public class HeaderLines extends ArrayList<ByteBuffer> {
      * of ambiguity validateFraming() closes for Content-Length/Transfer-Encoding, extended to
      * header syntax itself):
      * <ul>
-     *   <li>obs-fold — a header line beginning with a space/tab is legacy line-folding
+     *   <li>obs-fold (in a request; a response's is joined before, see unfold()) — a header line beginning with a space/tab is legacy line-folding
      *       (RFC 7230 §3.2.4) that must be rejected rather than treated as its own header;</li>
      *   <li>whitespace between the field-name and the colon (e.g. "Foo : bar") — RFC 9112 §5.1
      *       requires a recipient to reject this outright rather than strip the whitespace,
@@ -610,6 +610,48 @@ public class HeaderLines extends ArrayList<ByteBuffer> {
                 }
             }
         }
+    }
+
+    /** Joins a header folded over several lines (RFC 9112, 5.2) to one. */
+    private void unfold() {
+        for (int i = 2; i < size(); i++) {
+            ByteBuffer line = get(i);
+            if (line.getLength() == 0 || (line.getBuffer()[0] != ' ' && line.getBuffer()[0] != '\t')) continue;
+            int from = 0;
+            while (from < line.getLength() && (line.getBuffer()[from] == ' ' || line.getBuffer()[from] == '\t')) from++;
+            ByteBuffer first = get(i - 1);
+            byte[] joined = java.util.Arrays.copyOf(first.getBuffer(), first.getLength() + 1 + line.getLength() - from);
+            joined[first.getLength()] = ' ';
+            System.arraycopy(line.getBuffer(), from, joined, first.getLength() + 1, line.getLength() - from);
+            set(i - 1, new ByteBuffer(joined));
+            remove(i--);
+        }
+    }
+
+    /**
+     * Drops a Content-Length that Transfer-Encoding overrides, and all but one of several that agree
+     * (RFC 9112, 6.3). Those that do not agree stay, to be rejected.
+     */
+    private void dropRedundantContentLength() {
+        if (hasHeader(HTTP.HEADER.TRANSFER_ENCODING)) {
+            removeHeadersNamed("Content-Length");
+            return;
+        }
+        String value = null;
+        int count = 0;
+        for (int i = 1; i < size(); i++) {
+            ByteBuffer line = get(i);
+            int colon = startsWithIgnoreCase(line.getBuffer(), line.getLength(), HTTP.HEADER.CONTENT_LENGTH);
+            if (colon < 0) continue;
+            String all = trimHeaderValueAsString(line.getBuffer(), line.getLength(), colon + 1);
+            if (all == null) return;
+            for (String one : all.split(",", -1)) {
+                if (value != null && !value.equals(one.trim())) return;
+                value = one.trim();
+                count++;
+            }
+        }
+        if (count > 1 && isDigits(value)) setHeaderLine("Content-Length: " + value);
     }
 
     private static boolean isDigits(String value) {
@@ -796,6 +838,10 @@ public class HeaderLines extends ArrayList<ByteBuffer> {
         } catch (NumberFormatException e) {
             throw new IllegalArgumentException("Invalid status code: " + statusCodeStr);
         }
+
+        // What RFC 9112 lets a proxy put right in a response, so that both sides read it alike.
+        unfold();
+        dropRedundantContentLength();
 
         // Reject malformed header syntax from the upstream response too — see
         // validateHeaderSyntax() for why.

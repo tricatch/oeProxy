@@ -39,8 +39,8 @@ public class RelayChunked {
             );
         }
 
-        ByteBuffer chunkSizeBuffer = new ByteBuffer(HTTP.CHUNK_SIZE_LINE_LENGTH);
-        ByteBuffer chunkTrailerBuffer = new ByteBuffer(HTTP.CHUNK_SIZE_LINE_LENGTH);
+        ByteBuffer chunkSizeBuffer = new ByteBuffer(HTTP.INIT_CHUNK_LINE_LENGTH);
+        ByteBuffer chunkTrailerBuffer = new ByteBuffer(HTTP.INIT_CHUNK_LINE_LENGTH);
         byte[] chunkBodyBuffer = new byte[HTTP.BODY_BUFFER_SIZE];
         // monitored is decided once, at REQ_HEADER time, for this whole request (see
         // PassRequestExecutor) - not re-checked here.
@@ -49,7 +49,7 @@ public class RelayChunked {
 
         while (true) {
             // Read chunk size line
-            int bytesRead = in.readLine(chunkSizeBuffer, HTTP.CHUNK_SIZE_LINE_LENGTH);
+            int bytesRead = in.readLine(chunkSizeBuffer, HTTP.MAX_CHUNK_SIZE_LINE_LENGTH);
             
             if (bytesRead == -1) {
                 logger.warn("{}, {}, Unexpected end of stream while reading chunk size"
@@ -89,7 +89,7 @@ public class RelayChunked {
             if (chunkSize == 0) {
 
                 for(;;){
-                    bytesRead = in.readLine(chunkTrailerBuffer, HTTP.CHUNK_SIZE_LINE_LENGTH);
+                    bytesRead = in.readLine(chunkTrailerBuffer, HTTP.MAX_HEADER_LENGTH);
                     if( bytesRead < 0 ){
                         logger.warn("{}, {}, Unexpected end of stream while reading chunk trailer"
                                 , rid

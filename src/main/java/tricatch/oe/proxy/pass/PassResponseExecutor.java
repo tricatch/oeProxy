@@ -59,6 +59,7 @@ public class PassResponseExecutor implements Stopable {
 
         int bytesRead;
         boolean responseHeaderSent = false;
+        boolean untilClose = false;
 
         try {
 
@@ -166,6 +167,7 @@ public class PassResponseExecutor implements Stopable {
                 if (!upgrade) {
                     passRequestExecutor.restoreConfiguredSoTimeout();
                 }
+                untilClose = response.getBodyStream() == HttpStream.UNTIL_CLOSE;
 
                 // Rewrite rules for this request's response (never a WebSocket upgrade's 101).
                 RewritePlan rewritePlan = upgrade ? null : passRequestExecutor.getRewritePlan();
@@ -175,7 +177,7 @@ public class PassResponseExecutor implements Stopable {
                     long before = clientOut.getWrittenBytes();
                     try {
                         connection = Rewriting.respond(rewritePlan, responseHeaders, response, isHeadRequest, serverIn, clientOut,
-                                millis -> passRequestExecutor.setServerSoTimeout(millis == 0 ? passRequestExecutor.getServerReadTimeout() : millis),
+                                responseTimeouts(),
                                 ownerIdentifier, rid, monitored);
                     } finally {
                         responseHeaderSent = clientOut.getWrittenBytes() != before;
@@ -192,6 +194,7 @@ public class PassResponseExecutor implements Stopable {
                     }
 
                     // Relay response body to client
+                    passRequestExecutor.responseBodyBegins();
                     connection = RelayBody.relayResponseBody(ownerIdentifier, rid, HttpStream.Flow.RES, response, serverIn, clientOut, monitored);
                 }
                 if (connection == HttpStream.Connection.CLOSE) {
@@ -201,6 +204,8 @@ public class PassResponseExecutor implements Stopable {
                 boolean closing = passRequestExecutor.isStop() || response.shouldCloseConnection();
                 // stop first: the request thread may read both as soon as awaitingResponse turns false.
                 if (closing) passRequestExecutor.setStop(true);
+                // Before the end is told: the request thread may put another connection in place then.
+                else passRequestExecutor.setServerSoTimeout(passRequestExecutor.getServerReadTimeout());
                 passRequestExecutor.responseEnded();
                 if (closing) break;
 
@@ -222,8 +227,9 @@ public class PassResponseExecutor implements Stopable {
             if (endIfNoRequestIsWaiting() || leavesToReplace(false)) return;
             logger.error(this.passRequestExecutor.getUid() + ", " + e.getMessage());
             if (!responseHeaderSent) writeGatewayTimeoutIfPossible();
+            else if (untilClose) passRequestExecutor.abortClient();
         } catch (SocketException e){
-            if (endIfNoRequestIsWaiting() || leavesToReplace(true)) return;
+            if (endIfNoRequestIsWaiting() || leavesToReplace(true) || isBeingStopped(e)) return;
             if (responseHeaderSent) {
                 // Usually the client left in the middle of the body.
                 logger.debug("{}, relay ended: {}", this.passRequestExecutor.getUid(), e.getMessage());
@@ -235,15 +241,17 @@ public class PassResponseExecutor implements Stopable {
                 logger.error( this.passRequestExecutor.getUid() + ", " + e.getMessage(), e);
             }
             if (!responseHeaderSent) writeBadGatewayIfPossible(e);
+            else if (untilClose) passRequestExecutor.abortClient();
         } catch (IOException e) {
-            if (endIfNoRequestIsWaiting() || leavesToReplace(true)) return;
+            if (endIfNoRequestIsWaiting() || leavesToReplace(true) || isBeingStopped(e)) return;
             logger.error( this.passRequestExecutor.getUid() + ", " + e.getMessage(), e);
             if (!responseHeaderSent) writeBadGatewayIfPossible(e);
+            else if (untilClose) passRequestExecutor.abortClient();
         } catch (IllegalArgumentException e) {
             // Malformed response line, or ambiguous Content-Length/Transfer-Encoding framing
             // rejected by HeaderLines.validateFraming() to prevent response smuggling.
             logger.warn("{}, Rejected malformed/ambiguous response: {}", this.passRequestExecutor.getUid(), e.getMessage());
-            if (!responseHeaderSent) writeBadGatewayIfPossible(e);
+            if (!responseHeaderSent) writeBadGatewayIfPossible(new IOException("The backend's response cannot be relayed: " + e.getMessage(), e));
         } finally {
 
             VThreadExecutor.removeVirtualThread(Thread.currentThread());
@@ -283,6 +291,27 @@ public class PassResponseExecutor implements Stopable {
         }
         if (shortened && data) passRequestExecutor.setServerSoTimeout(passRequestExecutor.getServerReadTimeout());
         return data;
+    }
+
+    /** The connection is ended from this side already, so its error is no news. */
+    private boolean isBeingStopped(IOException e) {
+        if (!passRequestExecutor.isStop()) return false;
+        logger.debug("{}, connection closed: {}", this.rid, e.getMessage());
+        return true;
+    }
+
+    private Rewriting.Timeouts responseTimeouts() {
+        return new Rewriting.Timeouts() {
+            @Override
+            public void bodyBegins() throws IOException {
+                passRequestExecutor.responseBodyBegins();
+            }
+
+            @Override
+            public void set(int millis) throws IOException {
+                passRequestExecutor.setServerSoTimeout(millis);
+            }
+        };
     }
 
     /** Whether the request thread goes on with a new connection, now that this one ended. */

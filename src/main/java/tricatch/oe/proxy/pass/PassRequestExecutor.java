@@ -58,8 +58,13 @@ public class PassRequestExecutor implements Stopable {
     // everything else. Not yet admin-configurable like those two — just named here for now so the
     // value isn't a duplicated magic number.
     private static final int WEBSOCKET_IDLE_TIMEOUT_MS = 1000 * 60 * 5;
+    // How long a response that has begun may pause (an event stream without a heartbeat, say), when
+    // the read timeout, which its beginning has to meet, is not longer.
+    private static final int RESPONSE_PAUSE_TIMEOUT_MS = 1000 * 60 * 5;
 
     private Socket clientSocket;
+    // The TCP connection below the TLS of clientSocket.
+    private final Socket clientConnection;
     private HttpStreamReader clientIn = null;
     private HttpStreamWriter clientOut = null;
 
@@ -175,9 +180,10 @@ public class PassRequestExecutor implements Stopable {
     // thread before the request goes upstream, read by the response thread for its response.
     private volatile RewritePlan rewritePlan = null;
 
-    public PassRequestExecutor(Socket clientSocket, int connectTimeout, int readTimeout){
+    public PassRequestExecutor(Socket clientSocket, Socket clientConnection, int connectTimeout, int readTimeout){
 
         this.clientSocket = clientSocket;
+        this.clientConnection = clientConnection;
         this.connectTimeout = connectTimeout;
         this.readTimeout = readTimeout;
         this.serverReadTimeout = readTimeout;
@@ -297,6 +303,27 @@ public class PassRequestExecutor implements Stopable {
         if (server != null) server.setSoTimeout(timeout);
     }
 
+    /** From here on the response's own pauses count, not how long its beginning takes. */
+    void responseBodyBegins() throws SocketException {
+        int timeout = this.serverReadTimeout;
+        setServerSoTimeout(timeout == 0 ? 0 : Math.max(timeout, RESPONSE_PAUSE_TIMEOUT_MS)); // 0: no limit
+    }
+
+    /**
+     * Ends the client's connection with a reset and without TLS's closing message. After a proper end
+     * the client would take a body that only the end delimits for complete.
+     */
+    void abortClient(){
+        this.stop = true;
+        if (this.clientConnection == null) return;
+        try {
+            this.clientConnection.setSoLinger(true, 0);
+        } catch (SocketException e) {
+            logger.debug("{}, {}", uid, e.getMessage()); // closed already
+        }
+        closeQuietly(this.clientConnection, "clientConnection");
+    }
+
     int getServerReadTimeout(){
         return this.serverReadTimeout;
     }
@@ -358,8 +385,9 @@ public class PassRequestExecutor implements Stopable {
     // upgrade, so a keep-alive connection always continues on the configured timeouts (the
     // upstream's is the default route's own when that sets one).
     public void restoreConfiguredSoTimeout() throws SocketException {
-        if (this.clientSocket != null) this.clientSocket.setSoTimeout(this.readTimeout);
-        if (this.serverSocket != null) this.serverSocket.setSoTimeout(this.serverReadTimeout);
+        Socket client = this.clientSocket; // closeAll() may clear the field meanwhile
+        if (client != null) client.setSoTimeout(this.readTimeout);
+        setServerSoTimeout(this.serverReadTimeout);
     }
 
     public RewritePlan getRewritePlan(){
@@ -807,7 +835,7 @@ public class PassRequestExecutor implements Stopable {
         try {
             clientSocket.setSoTimeout(DROP_BODY_IDLE_MS);
             RelayBody.relayRequestBody(this.ownerIdentifier, this.rid, HttpStream.Flow.REQ, request, clientIn, new HttpStreamWriter(nowhere), this.monitored);
-        } catch (IOException | RuntimeException e) { // also the fields closeAll() clears when the server stops
+        } catch (IOException | RuntimeException e) {
             logger.debug("{}, request body not read to its end: {}", rid, e.getMessage());
         }
     }
@@ -827,7 +855,7 @@ public class PassRequestExecutor implements Stopable {
             do {
                 clientSocket.setSoTimeout(DROP_BODY_IDLE_MS); // each time: a response sets it back
             } while (clientIn.read(buffer) != -1 && System.nanoTime() - deadline < 0);
-        } catch (IOException | RuntimeException e) { // also the fields closeAll() clears when the server stops
+        } catch (IOException | RuntimeException e) {
             logger.debug("{}, rest of the request body not read: {}", rid, e.getMessage());
         }
     }
@@ -1059,9 +1087,13 @@ public class PassRequestExecutor implements Stopable {
         }
     }
 
+    /** Called by another thread: the sockets only, whose end this one's own closeAll() follows. */
     @Override
     public void stop() {
-        this.closeAll();
+        this.stop = true;
+        LockSupport.unpark(this.thisThread);
+        closeQuietly(this.serverSocket, "serverSocket");
+        closeQuietly(this.clientSocket, "clientSocket");
     }
 
     @Override

@@ -13,7 +13,7 @@ class PassRequestExecutorClaimErrorResponseTest {
 
     @Test
     void onlyTheFirstCallerClaimsIt() {
-        PassRequestExecutor executor = new PassRequestExecutor(null, 5000, 5000);
+        PassRequestExecutor executor = new PassRequestExecutor(null, null, 5000, 5000);
 
         assertThat(executor.claimErrorResponse()).isTrue();
         assertThat(executor.claimErrorResponse()).isFalse();
@@ -22,7 +22,7 @@ class PassRequestExecutorClaimErrorResponseTest {
 
     @Test
     void underConcurrentRace_exactlyOneThreadWinsTheClaim() throws Exception {
-        PassRequestExecutor executor = new PassRequestExecutor(null, 5000, 5000);
+        PassRequestExecutor executor = new PassRequestExecutor(null, null, 5000, 5000);
 
         int threadCount = 50;
         ExecutorService pool = Executors.newFixedThreadPool(threadCount);

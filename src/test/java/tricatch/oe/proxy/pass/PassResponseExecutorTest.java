@@ -28,7 +28,7 @@ class PassResponseExecutorTest {
         ByteArrayOutputStream rawOut = new ByteArrayOutputStream();
         HttpStreamWriter clientOut = new HttpStreamWriter(rawOut);
 
-        PassRequestExecutor passRequestExecutor = new PassRequestExecutor(null, 5000, 5000);
+        PassRequestExecutor passRequestExecutor = new PassRequestExecutor(null, null, 5000, 5000);
         passRequestExecutor.setAwaitingResponse(true);
         PassResponseExecutor executor = new PassResponseExecutor(passRequestExecutor, serverIn, clientOut, 0L);
 
@@ -54,7 +54,7 @@ class PassResponseExecutorTest {
         ByteArrayOutputStream rawOut = new ByteArrayOutputStream();
         HttpStreamWriter clientOut = new HttpStreamWriter(rawOut);
 
-        PassRequestExecutor passRequestExecutor = new PassRequestExecutor(null, 5000, 5000);
+        PassRequestExecutor passRequestExecutor = new PassRequestExecutor(null, null, 5000, 5000);
         bumpGeneration(passRequestExecutor); // generation is now 1
         PassResponseExecutor stale = new PassResponseExecutor(passRequestExecutor, serverIn, clientOut, 1L);
         bumpGeneration(passRequestExecutor); // a newer child has since taken over; now generation 2
