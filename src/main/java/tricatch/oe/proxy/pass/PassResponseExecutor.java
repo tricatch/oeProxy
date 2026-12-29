@@ -163,8 +163,13 @@ public class PassResponseExecutor implements Stopable {
                 RewritePlan rewritePlan = upgrade ? null : passRequestExecutor.getRewritePlan();
                 HttpStream.Connection connection;
                 if (rewritePlan != null && rewritePlan.changesResponse()) {
-                    responseHeaderSent = true;
-                    connection = Rewriting.respond(rewritePlan, responseHeaders, response, isHeadRequest, serverIn, clientOut, ownerIdentifier, rid, monitored);
+                    // A body to edit is read first: until something was written, a failure is answered.
+                    long before = clientOut.getWrittenBytes();
+                    try {
+                        connection = Rewriting.respond(rewritePlan, responseHeaders, response, isHeadRequest, serverIn, clientOut, ownerIdentifier, rid, monitored);
+                    } finally {
+                        responseHeaderSent = clientOut.getWrittenBytes() != before;
+                    }
                 } else {
                     clientOut.writeHeaders(responseHeaders);
                     responseHeaderSent = true;

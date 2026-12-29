@@ -155,7 +155,7 @@ public final class RewriteRules {
     public static final String N_FILE_SIZE = "file.size";
     /** {@code body.file} could not be read. */
     public static final String N_FILE_READ = "file.read";
-    /** A regex replacement failed on a body (a group its {@code with} names does not exist). */
+    /** A regex replacement failed on a body (a group its {@code with} names does not exist, or it recursed too deeply for the body). */
     public static final String N_REPLACE_FAILED = "replace.failed";
     /** The body to edit is larger than {@link #MAX_BODY}: it was sent as it was. */
     public static final String N_BODY_SIZE = "body.size";

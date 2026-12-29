@@ -100,6 +100,102 @@ class RewriteRelayTest {
         }
     }
 
+    /** Answers one request, then closes the connection after {@code idleMs} without another. */
+    private static Backend closingWhenIdle(int idleMs) {
+        return (in, out, socket) -> {
+            head(in);
+            reply(out, "upstream");
+            socket.setSoTimeout(idleMs);
+            head(in);
+        };
+    }
+
+    @Test
+    void aSlowMock_survivesTheUpstreamClosingItsIdleConnection() throws Exception {
+        routeAll(proxy.http(closingWhenIdle(200)));
+        rules("""
+                - match: { host: HOST, path: /delayed }
+                  response: { mock: true, delay: 700, body: { text: mock } }
+                - match: { host: HOST, path: /upload }
+                  response: { mock: true, body: { text: mock } }
+                """);
+        try (Client client = proxy.client(HOST)) {
+            assertThat(client.get(HOST, "/").body()).isEqualTo("upstream");
+            assertThat(client.get(HOST, "/delayed").body()).isEqualTo("mock");
+            // The connection goes on, over a new upstream one.
+            assertThat(client.get(HOST, "/").body()).isEqualTo("upstream");
+            client.send("POST /upload HTTP/1.1\r\nHost: " + HOST + "\r\nContent-Length: 2\r\n\r\na");
+            Thread.sleep(700);
+            client.send("b");
+            assertThat(client.read().body()).isEqualTo("mock");
+            assertThat(client.get(HOST, "/").body()).isEqualTo("upstream");
+        }
+    }
+
+    @Test
+    void aRegexThatRecursesTooDeeply_is502() throws Exception {
+        routeAll(proxy.http(always("<p>" + "a line\n".repeat(200_000) + "</p>")));
+        rules("""
+                - match: { host: HOST }
+                  response: { body: { replace: [ { find: '<p>(.|\\n)*?</p>', with: "", regex: true } ] } }
+                """);
+        try (Client client = proxy.client(HOST)) {
+            Response response = client.get(HOST, "/");
+            assertThat(response.status()).contains(" 502 ");
+            assertThat(response.body()).contains(RewriteRules.N_REPLACE_FAILED);
+        }
+    }
+
+    @Test
+    void anUpstreamLostWhileItsBodyIsCollected_is502() throws Exception {
+        routeAll(proxy.http((in, out, socket) -> {
+            head(in);
+            out.write("HTTP/1.1 200 OK\r\nContent-Length: 100\r\n\r\nhalf".getBytes(StandardCharsets.ISO_8859_1));
+            out.flush();
+            Thread.sleep(300);
+            socket.setSoLinger(true, 0); // a reset, not an end
+        }));
+        rules("""
+                - match: { host: HOST }
+                  response: { body: { replace: [ { find: "half", with: "all" } ] } }
+                """);
+        try (Client client = proxy.client(HOST)) {
+            assertThat(client.get(HOST, "/").status()).isEqualTo("HTTP/1.1 502 Bad Gateway");
+        }
+    }
+
+    @Test
+    void aResponseToChange_isAskedForUnconditionally() throws Exception {
+        BlockingQueue<String> seen = new LinkedBlockingQueue<>();
+        routeAll(proxy.http((in, out, socket) -> {
+            for (String head; !(head = head(in)).isEmpty(); ) {
+                seen.add(head);
+                reply(out, "old");
+            }
+        }));
+        rules("""
+                - match: { host: HOST, path: /body }
+                  response: { body: { replace: [ { find: old, with: new } ] } }
+                - match: { host: HOST, path: /header }
+                  response: { header: [ "--Content-Security-Policy" ] }
+                - match: { host: HOST, path: /delay }
+                  response: { delay: 1 }
+                """);
+        String conditions = "If-None-Match: \"1\"\r\nIf-Modified-Since: Tue, 01 Dec 2026 00:00:00 GMT\r\n";
+        try (Client client = proxy.client(HOST)) {
+            for (String line : List.of("GET /body", "GET /header", "GET /delay", "GET /other", "PUT /body")) {
+                client.send(line + " HTTP/1.1\r\nHost: " + HOST + "\r\n" + conditions + "\r\n");
+                assertThat(client.read().body()).as(line).isEqualTo(line.endsWith("/body") ? "new" : "old");
+                String head = seen.poll(5, TimeUnit.SECONDS);
+                if (line.equals("GET /body") || line.equals("GET /header")) {
+                    assertThat(head).as(line).doesNotContain("If-None-Match", "If-Modified-Since");
+                } else {
+                    assertThat(head).as(line).contains("If-None-Match", "If-Modified-Since");
+                }
+            }
+        }
+    }
+
     @Test
     void anUploadCutShort_isNotPassedOnAsAWholeRequest() throws Exception {
         for (String framing : List.of("Content-Length: 100\r\n\r\ndelete a,b", "Transfer-Encoding: chunked\r\n\r\na\r\ndelete a,b\r\n")) {

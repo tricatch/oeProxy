@@ -209,10 +209,13 @@ ReverseProxyServer.setRewriteRules(null);                     // 규칙 해제
   때는 본문을 끝까지(16MB까지, `MAX_BODY`) 모은 뒤 chunked 틀과 gzip·deflate 압축을 풀고,
   `Content-Type`의 charset(없으면 UTF-8)으로 읽어 바꾼 다음, 압축 없이 `Content-Length`를 붙여 보냅니다.
   응답 본문을 고치는 요청은 `Accept-Encoding`을 `gzip, deflate`로 바꿔 보냅니다(br·zstd는 풀 수 없음).
+- 응답의 상태 코드, 헤더, 본문을 바꾸는 규칙이 맞으면 GET·HEAD 요청의 `If-None-Match`와 `If-Modified-Since`를
+  지우고 보냅니다. 304가 오면 브라우저가 규칙이 적용되지 않은 캐시를 쓰기 때문입니다. 지운 헤더가 있으면
+  `REQ_REWRITE`가 만들어집니다.
 - 고칠 수 없는 본문(16MB 초과, 다른 압축, 텍스트가 아님, 바꿀 글자가 charset에 없음, 도중에 끊김)은 받은 그대로 보내고 이유를
   note로 남깁니다. 16MB를 넘는 chunked 본문은 모아 둔 부분부터 그대로 이어서 보냅니다.
 - 규칙이 잘못되어 바꿀 수 없으면 원래 메시지 대신 502로 답하고 연결을 닫습니다: `body.file`을 읽을 수 없거나
-  16MB를 넘거나 파일 접근이 꺼져 있음, `with`의 정규식 그룹이 없음, 바꾼 URL이 `/`로 시작하지 않음. URL과 요청
+  16MB를 넘거나 파일 접근이 꺼져 있음, `with`의 정규식 그룹이 없음, 정규식이 너무 깊게 재귀함(긴 본문에 `(.|\n)*` 등. `(?s).*?`로 쓰면 됨), 바꾼 URL이 `/`로 시작하지 않음. URL과 요청
   본문의 오류이면 요청을 업스트림에 보내지 않습니다. 이유는 `RES_REWRITE`의 note에 있고(보내지 않았으면
   `isMocked()`도 true), 페이지는 `ErrorPageRenderer.rewriteFailed`로 바꿀 수 있습니다.
 - 요청 본문을 바꿀 때는 본문을 먼저 받은 뒤 헤더를 보내므로 `Expect: 100-continue`를 지웁니다(curl은
@@ -246,6 +249,9 @@ ReverseProxyServer.setRewriteRules(null);                     // 규칙 해제
 - 백엔드가 이 프록시 자신인 vhost는 끝없이 반복 접속하는 대신 502로 답합니다.
 - 본문을 고치는 Rewrite 규칙이 있을 때, 도중에 끊긴 본문을 완전한 메시지로 바꿔 보내지 않습니다. 받은 데까지
   원래 `Content-Length`나 chunked 틀로 보내고 연결을 닫습니다(note는 `body.read`).
+- 응답을 바꾸는 규칙이 맞는 GET·HEAD 요청은 조건부 헤더를 지우고 보내므로, 캐시가 있어도 규칙이 적용됩니다.
+- 고칠 응답 본문을 모으는 중 업스트림이 끊기거나 정규식이 너무 깊게 재귀하면 연결만 닫지 않고 502(시간 초과는
+  504)로 답합니다. `mock` 응답이 늦어지는 동안 업스트림의 유휴 연결이 닫혀도 응답이 사라지지 않습니다.
 
 ## 0.3.1에서 올릴 때
 

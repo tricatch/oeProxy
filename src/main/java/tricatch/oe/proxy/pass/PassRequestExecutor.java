@@ -434,6 +434,12 @@ public class PassRequestExecutor implements Stopable {
                 RewritePlan plan = Rewriting.plan(httpRequest);
                 if (plan != null && plan.mocks() && !this.webSocketRequest) {
                     // No response is in flight: the previous one ended before this request was read.
+                    // An upstream that closes its idle connection meanwhile would end the client's too,
+                    // so one that may have to wait long is given up first.
+                    if (serverSocket != null && (plan.delayMs() > 0 || httpRequest.hasBody())) {
+                        socketGeneration.incrementAndGet(); // first, so its response thread leaves the client alone
+                        forceCloseServerSocket();
+                    }
                     if (Rewriting.mock(plan, httpRequest, clientIn, clientOut, this.ownerIdentifier, rid, this.monitored)) break;
                     continue;
                 }
@@ -522,7 +528,8 @@ public class PassRequestExecutor implements Stopable {
                 this.rewritePlan = plan;
                 // A changed request writes its own headers and body; an upgrade's frames are relayed as they are.
                 HttpStream.Connection rewritten = null;
-                if (this.rewritePlan != null && this.rewritePlan.changesRequest() && !this.webSocketRequest) {
+                boolean unconditional = plan != null && Rewriting.dropConditions(plan, requestHeaders, httpRequest);
+                if (plan != null && (plan.changesRequest() || unconditional) && !this.webSocketRequest) {
                     rewritten = Rewriting.request(this.rewritePlan, requestHeaders, httpRequest, clientIn, serverOut, this.ownerIdentifier, rid, this.monitored);
                 } else {
                     Rewriting.applyToRequest(this.rewritePlan, requestHeaders, this.ownerIdentifier, rid, this.monitored);

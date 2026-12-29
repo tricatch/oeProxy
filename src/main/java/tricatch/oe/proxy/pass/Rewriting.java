@@ -74,6 +74,9 @@ final class Rewriting {
     /** What a proxy that edits a response body asks for: the encodings it can undo. */
     private static final String ACCEPT_ENCODING = "Accept-Encoding: gzip, deflate";
 
+    /** The headers a 304 answers. */
+    private static final List<String> CONDITIONS = List.of("If-None-Match", "If-Modified-Since");
+
     private Rewriting() {}
 
     /** What the rules in force change for this request, or null. */
@@ -96,7 +99,7 @@ final class Rewriting {
         String to;
         try {
             to = plan.applyUrl(from);
-        } catch (RuntimeException e) {
+        } catch (RuntimeException | StackOverflowError e) {
             to = "";
         }
         if (to.equals(from)) return request;
@@ -156,6 +159,25 @@ final class Rewriting {
         if (plan == null || !plan.changesRequest()) return;
         requestHeaders(plan, headers);
         if (monitored) rewriteEvent(owner, rid, HttpEventType.REQ_REWRITE, headers, plan, null);
+    }
+
+    /**
+     * Makes a conditional GET or HEAD unconditional when {@code plan} changes the response: a 304
+     * would have the browser show its cached copy, which the rules did not change. Other methods
+     * keep their conditions, which guard a change there.
+     *
+     * @return whether a header was removed
+     */
+    static boolean dropConditions(RewritePlan plan, HeaderLines headers, HttpRequest request) {
+        if (request.getHttpStream() == HttpStream.WEBSOCKET || !("GET".equals(request.getMethod()) || "HEAD".equals(request.getMethod()))) return false;
+        if (plan.status() == null && plan.responseHeaders().isEmpty() && !plan.changesResponseBody()) return false;
+        boolean dropped = false;
+        for (String name : CONDITIONS) {
+            if (!headers.hasHeader(name.getBytes(StandardCharsets.US_ASCII))) continue;
+            headers.removeHeadersNamed(name);
+            dropped = true;
+        }
+        return dropped;
     }
 
     private static void requestHeaders(RewritePlan plan, HeaderLines headers) {
@@ -485,7 +507,8 @@ final class Rewriting {
         if (text.indexOf('\0') >= 0) throw new NoteException(RewriteRules.N_BODY_BINARY);
         try {
             for (RewriteRule.Replace r : replace) text = r.apply(text);
-        } catch (RuntimeException e) {
+        } catch (RuntimeException | StackOverflowError e) {
+            // The overflow: java.util.regex recurses for a repeated group such as (.|\n)*.
             throw new NoteException(RewriteRules.N_REPLACE_FAILED);
         }
         try {
